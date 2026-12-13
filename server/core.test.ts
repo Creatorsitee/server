@@ -27,9 +27,11 @@ import {
   moveServerEntries,
   unarchiveServerEntry,
 } from './files.ts';
-import { ensurePanelSecrets, type PanelDatabase } from './store.ts';
+import { ensurePanelSecrets, readDb, resetDbCacheForTest, writeDb, type PanelDatabase } from './store.ts';
 import {
+  clearGeoCacheForTest,
   extractClientContext,
+  getGeoCacheSize,
   hasIpRegisteredAccount,
   isGeoAccessAllowed,
   isPrivateOrLoopbackIp,
@@ -37,6 +39,7 @@ import {
   recordIpRegistration,
   resolveIpCountry,
 } from './security.ts';
+import { DdosGuard, PerServerDdosGuard, classifyRequestTier, hasMalformedHttpHeaders } from './ddos.ts';
 import {
   getDefaultStartupConfig,
   isValidEnvKey,
@@ -50,8 +53,11 @@ import {
   classifyExistingDnsConflict,
   createCloudflareCname,
   deleteCloudflareRecord,
+  diagnoseCloudflareSetup,
   disableZoneHttp3BestEffort,
   isCloudflareTunnelCnameTarget,
+  normalizeTunnelCnameTarget,
+  verifyCloudflareTunnelTarget,
 } from './tunnel.ts';
 import { detectLanguageId } from '../src/utils/languageDetect.ts';
 import { resolveCanonicalUrl, resolvePageSeo } from '../src/utils/seo.ts';
@@ -535,7 +541,325 @@ test('Cloudflare DNS CNAME create & delete handle proxied and unproxied (proxied
     return new Response(JSON.stringify({ success: false }), { status: 403 });
   }) as typeof fetch);
   assert.equal(forbiddenResult, false);
+
+  // Tunnel target normalization & Error 1016 pre-flight validation
+  assert.equal(
+    normalizeTunnelCnameTarget('https://11111111-2222-3333-4444-555555555555/'),
+    '11111111-2222-3333-4444-555555555555.cfargotunnel.com'
+  );
+  assert.equal(
+    normalizeTunnelCnameTarget('11111111-2222-3333-4444-555555555555.cfargotunnel.com.'),
+    '11111111-2222-3333-4444-555555555555.cfargotunnel.com'
+  );
+
+  await assert.rejects(
+    () => verifyCloudflareTunnelTarget(tunnelTarget, 'acct-zone', 'acct-other', auth),
+    /Error 1016/
+  );
+
+  await assert.rejects(
+    () =>
+      verifyCloudflareTunnelTarget(
+        tunnelTarget,
+        'acct-zone',
+        'acct-zone',
+        auth,
+        (async () => new Response(JSON.stringify({ success: false }), { status: 404 })) as typeof fetch
+      ),
+    /Error 1016/
+  );
+
+  // Diagnostic check surfaces missing Universal SSL (ERR_CONNECTION_CLOSED) & unproxied tunnel CNAME (Error 1016)
+  const diagResults = await diagnoseCloudflareSetup(
+    {
+      email: 'admin@example.com',
+      tunnel_cname: tunnelTarget,
+      root_domains: ['cmnty.qzz.io'],
+      account_id: 'acct-1',
+      tunnel_id: '11111111-2222-3333-4444-555555555555',
+    },
+    [
+      {
+        id: 1,
+        server_uuid: 'srv-1',
+        domain: 'god.cmnty.qzz.io',
+        root_domain: 'cmnty.qzz.io',
+        allocation: '127.0.0.1:10001',
+        cf_record_id: 'rec-1',
+        zone_id: 'zone-qzz',
+        status: 'active',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+    auth,
+    (async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.endsWith('/cfd_tunnel/11111111-2222-3333-4444-555555555555')) {
+        return new Response(JSON.stringify({ success: true, result: { name: 'vps', status: 'healthy' } }), { status: 200 });
+      }
+      if (u.endsWith('/configurations')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: { config: { ingress: [{ hostname: 'god.cmnty.qzz.io', service: 'http://127.0.0.1:10001' }] } },
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/zones?name=cmnty.qzz.io')) {
+        return new Response(
+          JSON.stringify({ success: true, result: [{ id: 'zone-qzz', account: { id: 'acct-1' } }] }),
+          { status: 200 }
+        );
+      }
+      if (u.endsWith('/settings/ssl')) {
+        return new Response(JSON.stringify({ success: true, result: { value: 'full' } }), { status: 200 });
+      }
+      if (u.endsWith('/ssl/universal/settings')) {
+        return new Response(JSON.stringify({ success: true, result: { enabled: true } }), { status: 200 });
+      }
+      if (u.includes('/ssl/certificate_packs')) {
+        return new Response(
+          JSON.stringify({ success: true, result: [{ type: 'universal', status: 'pending_validation' }] }),
+          { status: 200 }
+        );
+      }
+      if (u.endsWith('/settings/http3')) {
+        return new Response(JSON.stringify({ success: true, result: { value: 'off' } }), { status: 200 });
+      }
+      if (u.includes('/dns_records?name=god.cmnty.qzz.io')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ id: 'rec-1', type: 'CNAME', name: 'god.cmnty.qzz.io', content: tunnelTarget, proxied: false }],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch
+  );
+  assert.ok(diagResults.some((d) => d.status === 'error' && d.detail.includes('ERR_CONNECTION_CLOSED')));
+  assert.ok(diagResults.some((d) => d.status === 'error' && d.detail.includes('Error 1016')));
 });
+
+test('DdosGuard enforces tiered rate limits, auto-bans repeat offenders, bounds memory, and caps in-flight concurrency', () => {
+  assert.equal(classifyRequestTier('POST', '/api/auth/login', false), 'auth');
+  assert.equal(classifyRequestTier('POST', '/api/servers/abc/files/upload', false), 'heavy');
+  assert.equal(classifyRequestTier('GET', '/api/servers', false), 'api');
+  assert.equal(classifyRequestTier('GET', '/', true), 'hosted');
+  assert.equal(classifyRequestTier('GET', '/assets/app.js', false), 'general');
+
+  const guard = new DdosGuard({
+    rules: {
+      auth: {
+        windowMs: 10_000,
+        maxRequests: 3,
+        banThresholdStrikes: 2,
+        banDurationMs: 30_000,
+        maxBanDurationMs: 120_000,
+      },
+      heavy: {
+        windowMs: 10_000,
+        maxRequests: 5,
+        banThresholdStrikes: 3,
+        banDurationMs: 30_000,
+        maxBanDurationMs: 120_000,
+      },
+      api: {
+        windowMs: 10_000,
+        maxRequests: 10,
+        banThresholdStrikes: 3,
+        banDurationMs: 30_000,
+        maxBanDurationMs: 120_000,
+      },
+      hosted: {
+        windowMs: 10_000,
+        maxRequests: 4,
+        banThresholdStrikes: 2,
+        banDurationMs: 30_000,
+        maxBanDurationMs: 120_000,
+      },
+      general: {
+        windowMs: 10_000,
+        maxRequests: 10,
+        banThresholdStrikes: 3,
+        banDurationMs: 30_000,
+        maxBanDurationMs: 120_000,
+      },
+    },
+    maxTrackedBuckets: 5,
+    maxBannedIps: 5,
+    maxInFlightPerIp: 2,
+    maxGlobalInFlight: 3,
+  });
+
+  const t0 = 1_000_000;
+  // 3 allowed auth requests
+  assert.equal(guard.checkRateLimit('114.1.2.3', 'auth', t0).allowed, true);
+  assert.equal(guard.checkRateLimit('114.1.2.3', 'auth', t0 + 100).allowed, true);
+  assert.equal(guard.checkRateLimit('114.1.2.3', 'auth', t0 + 200).allowed, true);
+
+  // 4th hits rate limit (strike 1), 5th triggers auto-ban (strike 2)
+  const limited = guard.checkRateLimit('114.1.2.3', 'auth', t0 + 300);
+  assert.equal(limited.allowed, false);
+  assert.equal(limited.statusCode, 429);
+  assert.equal(limited.reason, 'rate_limited');
+
+  const banned = guard.checkRateLimit('114.1.2.3', 'auth', t0 + 400);
+  assert.equal(banned.allowed, false);
+  assert.equal(banned.statusCode, 429);
+  assert.equal(banned.reason, 'banned');
+
+  // Even another tier (hosted) is immediately dropped while banned
+  assert.equal(guard.checkRateLimit('114.1.2.3', 'hosted', t0 + 5000).reason, 'banned');
+
+  // Ban expires after 30_000ms
+  assert.equal(guard.checkRateLimit('114.1.2.3', 'auth', t0 + 35_000).allowed, true);
+
+  // Concurrency caps per IP (max 2) and globally (max 3)
+  const c1 = guard.tryAcquireInFlight('114.9.9.1');
+  const c2 = guard.tryAcquireInFlight('114.9.9.1');
+  const c3 = guard.tryAcquireInFlight('114.9.9.1');
+  assert.equal(c1.allowed, true);
+  assert.equal(c2.allowed, true);
+  assert.equal(c3.allowed, false);
+  assert.equal(c3.reason, 'concurrency_ip');
+
+  const other1 = guard.tryAcquireInFlight('114.9.9.2');
+  const other2 = guard.tryAcquireInFlight('114.9.9.3');
+  assert.equal(other1.allowed, true);
+  assert.equal(other2.allowed, false);
+  assert.equal(other2.reason, 'concurrency_global');
+
+  c1.release();
+  c2.release();
+  other1.release();
+
+  // Bounded bucket tracking under randomized IP flood
+  for (let i = 0; i < 20; i += 1) {
+    guard.checkRateLimit(`203.0.113.${i}`, 'api', t0 + i);
+  }
+  assert.ok(guard.getStats().trackedBuckets <= 5);
+});
+
+test('resolveIpCountry bounds geoCache and deduplicates concurrent lookups for the same IP', async () => {
+  clearGeoCacheForTest();
+  let fetchCalls = 0;
+  const dedupFetcher = (async () => {
+    fetchCalls += 1;
+    await new Promise((r) => setTimeout(r, 15));
+    return new Response(JSON.stringify({ country: 'ID' }), { status: 200 });
+  }) as typeof fetch;
+
+  const results = await Promise.all([
+    resolveIpCountry('114.55.10.1', null, dedupFetcher, 3),
+    resolveIpCountry('114.55.10.1', null, dedupFetcher, 3),
+    resolveIpCountry('114.55.10.1', null, dedupFetcher, 3),
+  ]);
+  assert.deepEqual(results, ['ID', 'ID', 'ID']);
+  assert.equal(fetchCalls, 1);
+
+  for (let i = 2; i <= 6; i += 1) {
+    await resolveIpCountry(`114.55.10.${i}`, null, dedupFetcher, 3);
+  }
+  assert.ok(getGeoCacheSize() <= 3);
+  clearGeoCacheForTest();
+});
+
+test('store readDb/writeDb isolates in-memory cache mutations cleanly', () => {
+  resetDbCacheForTest();
+  const initial = readDb();
+  const mutated = readDb();
+  mutated.users.push({
+    id: 'temp-unsaved',
+    email: 'unsaved@example.com',
+    passwordHash: 'x',
+    rootAdmin: false,
+    createdAt: new Date().toISOString(),
+  });
+  const afterUnsavedMutation = readDb();
+  assert.equal(afterUnsavedMutation.users.length, initial.users.length);
+  // Also confirm writeDb signature stays sound without mutating real disk state unnecessarily
+  assert.equal(typeof writeDb, 'function');
+});
+
+test('PerServerDdosGuard isolates floods per server, triggers Surge Mode, and blocks attack signatures', () => {
+  assert.equal(hasMalformedHttpHeaders({ 'content-length': ['10', '20'] }), 'duplicate_content_length');
+  assert.equal(hasMalformedHttpHeaders({ 'content-length': '-5' }), 'invalid_content_length');
+  assert.equal(hasMalformedHttpHeaders({ 'content-length': '123' }), null);
+
+  const perServer = new PerServerDdosGuard({
+    perIpWindowMs: 10_000,
+    perIpMaxNormal: 5,
+    perIpMaxSurge: 2,
+    serverWindowMs: 10_000,
+    serverMaxRequests: 8,
+    surgeTriggerRequests: 6,
+    surgeStrikeThreshold: 3,
+    surgeDurationMs: 30_000,
+    banThresholdStrikes: 2,
+    banDurationMs: 20_000,
+    maxInFlightPerServer: 2,
+    maxInFlightPerIpNormal: 2,
+    maxInFlightPerIpSurge: 1,
+  });
+
+  const t0 = 2_000_000;
+  const browserMeta = { userAgent: 'Mozilla/5.0 Chrome/130.0', accept: 'text/html' };
+
+  // Known attack tool blocked immediately regardless of server traffic
+  const attackRes = perServer.evaluateServerRequest('srv-a', '114.1.1.1', {
+    userAgent: 'SlowHTTPTest/1.8',
+    accept: '*/*',
+  }, t0);
+  assert.equal(attackRes.allowed, false);
+  assert.equal(attackRes.reason, 'attack_tool');
+
+  // Distributed flood across multiple IPs targeting srv-a triggers Surge Mode at 6th req and quota shed at 9th req
+  for (let i = 1; i <= 6; i += 1) {
+    const r = perServer.evaluateServerRequest('srv-a', `114.2.0.${i}`, browserMeta, t0 + i * 10);
+    assert.equal(r.allowed, true);
+  }
+  assert.equal(perServer.isServerInSurge('srv-a', t0 + 100), true);
+
+  // During Surge Mode on srv-a, headless empty-UA bot flood is rejected immediately
+  const botRes = perServer.evaluateServerRequest('srv-a', '114.3.0.1', { userAgent: '', accept: '' }, t0 + 110);
+  assert.equal(botRes.allowed, false);
+  assert.equal(botRes.reason, 'surge_bot_filtered');
+
+  // Push srv-a past serverMaxRequests (8)
+  assert.equal(perServer.evaluateServerRequest('srv-a', '114.2.0.7', browserMeta, t0 + 120).allowed, true);
+  assert.equal(perServer.evaluateServerRequest('srv-a', '114.2.0.8', browserMeta, t0 + 130).allowed, true);
+  const quotaExceeded = perServer.evaluateServerRequest('srv-a', '114.2.0.9', browserMeta, t0 + 140);
+  assert.equal(quotaExceeded.allowed, false);
+  assert.equal(quotaExceeded.statusCode, 503);
+  assert.equal(quotaExceeded.reason, 'server_quota_exceeded');
+
+  // Isolation: srv-b is completely unaffected by srv-a's DDoS & Surge Mode!
+  assert.equal(perServer.isServerInSurge('srv-b', t0 + 150), false);
+  const srvBRes = perServer.evaluateServerRequest('srv-b', '114.2.0.9', browserMeta, t0 + 150);
+  assert.equal(srvBRes.allowed, true);
+  assert.equal(srvBRes.inSurgeMode, false);
+
+  // Per-server concurrency isolation: saturating srv-a does NOT block srv-b
+  const a1 = perServer.tryAcquireServerInFlight('srv-a', '114.4.0.1', t0 + 160);
+  const a2 = perServer.tryAcquireServerInFlight('srv-a', '114.4.0.2', t0 + 160);
+  const a3 = perServer.tryAcquireServerInFlight('srv-a', '114.4.0.3', t0 + 160);
+  assert.equal(a1.allowed, true);
+  assert.equal(a2.allowed, true);
+  assert.equal(a3.allowed, false);
+  assert.equal(a3.reason, 'server_concurrency');
+
+  const b1 = perServer.tryAcquireServerInFlight('srv-b', '114.4.0.3', t0 + 160);
+  assert.equal(b1.allowed, true);
+
+  a1.release();
+  a2.release();
+  b1.release();
+});
+
+
 
 
 

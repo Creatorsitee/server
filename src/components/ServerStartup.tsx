@@ -118,6 +118,7 @@ export default function ServerStartup({
     let active = true;
     const controller = new AbortController();
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveFailures = 0;
 
     const connect = async () => {
       if (!active || controller.signal.aborted) return;
@@ -125,14 +126,24 @@ export default function ServerStartup({
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
 
+      let nextDelayMs = 2500;
       try {
         const res = await fetch(`/api/servers/${server.uuid}/logs/stream`, {
           credentials: 'include',
           headers,
           signal: controller.signal,
         });
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          active = false;
+          return;
+        }
+        if (res.status === 429 || res.status === 503) {
+          nextDelayMs = 12_000;
+          throw new Error('Rate limited');
+        }
         if (!res.ok || !res.body) throw new Error('Stream unavailable');
 
+        consecutiveFailures = 0;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -182,13 +193,14 @@ export default function ServerStartup({
           }
         }
       } catch {
-        // ignore abort/network close
+        consecutiveFailures += 1;
+        nextDelayMs = Math.max(nextDelayMs, Math.min(15_000, 2000 * Math.pow(2, Math.min(consecutiveFailures, 3))));
       }
 
       if (active && !controller.signal.aborted) {
         reconnectTimer = setTimeout(() => {
           void connect();
-        }, 2000);
+        }, nextDelayMs);
       }
     };
 

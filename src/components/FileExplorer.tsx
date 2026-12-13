@@ -221,18 +221,22 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
     }
   };
 
+  const saveHandlerRef = useRef<() => Promise<void>>(handleSaveEditor);
+  saveHandlerRef.current = handleSaveEditor;
+
   // Keyboard Ctrl+S / Cmd+S support in CodeMirror editor
+  const hasOpenEditor = editorState !== null;
   useEffect(() => {
-    if (!editorState) return;
+    if (!hasOpenEditor) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void handleSaveEditor();
+        void saveHandlerRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [hasOpenEditor]);
 
   const cmExtensions = useMemo(
     () => getCodeMirrorExtensions(editorState?.languageId || 'plaintext'),
@@ -903,46 +907,47 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
         <div
           role="region"
           aria-label="Mass file actions"
-          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-xl bg-neutral-900 border border-neutral-700 rounded-lg shadow-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          data-testid="mass-actions-bar"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-xl bg-neutral-900 border border-neutral-700 rounded-lg shadow-2xl px-4 py-3 grid grid-cols-[1fr_auto] sm:flex sm:items-center sm:justify-between gap-2.5 sm:gap-3"
         >
-          <span className="text-xs sm:text-sm font-medium text-neutral-200">
+          <span className="text-xs sm:text-sm font-medium text-neutral-200 self-center whitespace-nowrap">
             {selectedPaths.length} selected
           </span>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="col-span-2 sm:col-span-1 order-3 sm:order-2 flex items-center gap-2 sm:ml-auto">
             <button
               type="button"
               onClick={() => setModal({ type: 'move', targets: selectedPaths, input: currentPath })}
-              className="px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs font-medium inline-flex items-center gap-1.5"
+              className="flex-1 sm:flex-initial px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
-              <FolderInput className="w-3.5 h-3.5" />
+              <FolderInput className="w-3.5 h-3.5 shrink-0" />
               Move
             </button>
             <button
               type="button"
               onClick={() => setModal({ type: 'archive', targets: selectedPaths, format: 'tar.gz' })}
-              className="px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs font-medium inline-flex items-center gap-1.5"
+              className="flex-1 sm:flex-initial px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
-              <Archive className="w-3.5 h-3.5" />
+              <Archive className="w-3.5 h-3.5 shrink-0" />
               Archive
             </button>
             <button
               type="button"
               onClick={() => setModal({ type: 'delete', targets: selectedPaths })}
-              className="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium inline-flex items-center gap-1.5"
+              className="flex-1 sm:flex-initial px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
-              <Trash2 className="w-3.5 h-3.5" />
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
               Delete
             </button>
-            <button
-              type="button"
-              onClick={() => setSelectedPaths([])}
-              aria-label="Clear selection"
-              title="Clear selection"
-              className="p-1.5 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-neutral-300 hover:text-white rounded inline-flex items-center justify-center transition"
-            >
-              <X className="w-4 h-4" />
-            </button>
           </div>
+          <button
+            type="button"
+            onClick={() => setSelectedPaths([])}
+            aria-label="Clear selection"
+            title="Clear selection"
+            className="order-2 sm:order-3 justify-self-end self-center p-1.5 bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-neutral-300 hover:text-white rounded inline-flex items-center justify-center transition shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 

@@ -1,9 +1,11 @@
+import type { IncomingMessage } from 'node:http';
 import net from 'node:net';
-import type { Request } from 'express';
 import type { PanelDatabase } from './store.ts';
 
 export const ALLOWED_COUNTRIES = new Set(['ID', 'MY']);
 const GEO_CACHE_TTL_MS = 1000 * 60 * 60 * 24;
+const MAX_GEO_CACHE_SIZE = 10_000;
+const MAX_INFLIGHT_GEO_LOOKUPS = 40;
 
 interface GeoCacheEntry {
   country: string | null;
@@ -11,6 +13,36 @@ interface GeoCacheEntry {
 }
 
 const geoCache = new Map<string, GeoCacheEntry>();
+const pendingGeoLookups = new Map<string, Promise<string | null>>();
+
+export function getGeoCacheSize(): number {
+  return geoCache.size;
+}
+
+export function clearGeoCacheForTest(): void {
+  geoCache.clear();
+  pendingGeoLookups.clear();
+}
+
+function setGeoCacheBounded(ip: string, entry: GeoCacheEntry, maxSize = MAX_GEO_CACHE_SIZE): void {
+  if (geoCache.has(ip)) {
+    geoCache.delete(ip);
+  } else if (geoCache.size >= maxSize) {
+    const now = Date.now();
+    for (const [k, v] of geoCache.entries()) {
+      if (v.expiresAt <= now) {
+        geoCache.delete(k);
+      }
+      if (geoCache.size < maxSize) break;
+    }
+    while (geoCache.size >= maxSize) {
+      const oldestKey = geoCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      geoCache.delete(oldestKey);
+    }
+  }
+  geoCache.set(ip, entry);
+}
 
 export interface ClientRequestContext {
   ip: string;
@@ -74,7 +106,9 @@ export function isPrivateOrLoopbackIp(ip: string): boolean {
   return false;
 }
 
-export function extractClientContext(req: Request): ClientRequestContext {
+export function extractClientContext(
+  req: Pick<IncomingMessage, 'socket' | 'headers'>
+): ClientRequestContext {
   const socketIp = normalizeIp(req.socket?.remoteAddress || '');
   const trustedProxyHop = isPrivateOrLoopbackIp(socketIp);
 
@@ -132,7 +166,8 @@ export function extractClientContext(req: Request): ClientRequestContext {
 export async function resolveIpCountry(
   ip: string,
   cfCountryHint: string | null = null,
-  fetcher: typeof fetch = fetch
+  fetcher: typeof fetch = fetch,
+  maxCacheSize = MAX_GEO_CACHE_SIZE
 ): Promise<string | null> {
   if (cfCountryHint && /^[A-Z]{2}$/.test(cfCountryHint)) {
     return cfCountryHint;
@@ -148,48 +183,68 @@ export async function resolveIpCountry(
     return cached.country;
   }
 
-  let detected: string | null = null;
-
-  // Primary: api.country.is (fast, HTTPS, zero API key)
-  try {
-    const res = await fetcher(`https://api.country.is/${encodeURIComponent(normalized)}`, {
-      signal: AbortSignal.timeout(2500),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { country?: string };
-      const code = typeof data.country === 'string' ? data.country.trim().toUpperCase() : '';
-      if (/^[A-Z]{2}$/.test(code)) {
-        detected = code;
-      }
-    }
-  } catch {
-    // try fallback
+  const inFlight = pendingGeoLookups.get(normalized);
+  if (inFlight) {
+    return inFlight;
   }
 
-  // Fallback: ipwho.is
-  if (!detected) {
+  if (pendingGeoLookups.size >= MAX_INFLIGHT_GEO_LOOKUPS) {
+    return null;
+  }
+
+  const lookupPromise = (async () => {
+    let detected: string | null = null;
+
+    // Primary: api.country.is (fast, HTTPS, zero API key)
     try {
-      const res = await fetcher(`https://ipwho.is/${encodeURIComponent(normalized)}`, {
+      const res = await fetcher(`https://api.country.is/${encodeURIComponent(normalized)}`, {
         signal: AbortSignal.timeout(2500),
       });
       if (res.ok) {
-        const data = (await res.json()) as { success?: boolean; country_code?: string };
-        const code = typeof data.country_code === 'string' ? data.country_code.trim().toUpperCase() : '';
-        if (data.success !== false && /^[A-Z]{2}$/.test(code)) {
+        const data = (await res.json()) as { country?: string };
+        const code = typeof data.country === 'string' ? data.country.trim().toUpperCase() : '';
+        if (/^[A-Z]{2}$/.test(code)) {
           detected = code;
         }
       }
     } catch {
-      // lookup failed
+      // try fallback
     }
-  }
 
-  geoCache.set(normalized, {
-    country: detected,
-    expiresAt: Date.now() + (detected ? GEO_CACHE_TTL_MS : 1000 * 60 * 5),
+    // Fallback: ipwho.is
+    if (!detected) {
+      try {
+        const res = await fetcher(`https://ipwho.is/${encodeURIComponent(normalized)}`, {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { success?: boolean; country_code?: string };
+          const code = typeof data.country_code === 'string' ? data.country_code.trim().toUpperCase() : '';
+          if (data.success !== false && /^[A-Z]{2}$/.test(code)) {
+            detected = code;
+          }
+        }
+      } catch {
+        // lookup failed
+      }
+    }
+
+    setGeoCacheBounded(
+      normalized,
+      {
+        country: detected,
+        expiresAt: Date.now() + (detected ? GEO_CACHE_TTL_MS : 1000 * 60 * 5),
+      },
+      maxCacheSize
+    );
+
+    return detected;
+  })().finally(() => {
+    pendingGeoLookups.delete(normalized);
   });
 
-  return detected;
+  pendingGeoLookups.set(normalized, lookupPromise);
+  return lookupPromise;
 }
 
 export function isGeoAccessAllowed(country: string | null, isLocalInternal: boolean): boolean {

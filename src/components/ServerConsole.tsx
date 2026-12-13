@@ -51,6 +51,7 @@ export default function ServerConsole({
     fetchDetail();
 
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveFailures = 0;
 
     const connectStream = async () => {
       if (!active || controller.signal.aborted) return;
@@ -60,16 +61,26 @@ export default function ServerConsole({
         headers.Authorization = `Bearer ${token}`;
       }
 
+      let nextDelayMs = 2000;
       try {
         const res = await fetch(`/api/servers/${server.uuid}/logs/stream`, {
           credentials: 'include',
           headers,
           signal: controller.signal,
         });
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          active = false;
+          return;
+        }
+        if (res.status === 429 || res.status === 503) {
+          nextDelayMs = 12_000;
+          throw new Error('Rate limited');
+        }
         if (!res.ok || !res.body) {
           throw new Error('Stream unavailable');
         }
 
+        consecutiveFailures = 0;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -122,18 +133,20 @@ export default function ServerConsole({
           }
         }
       } catch {
-        // stream aborted or dropped
+        consecutiveFailures += 1;
+        nextDelayMs = Math.max(nextDelayMs, Math.min(15_000, 1500 * Math.pow(2, Math.min(consecutiveFailures, 3))));
       }
 
       if (active && !controller.signal.aborted) {
         reconnectTimer = setTimeout(() => {
           void connectStream();
-        }, 1500);
+        }, nextDelayMs);
       }
     };
 
     void connectStream();
     const metadataTimer = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       apiRequest<{ server: VpsServer }>(`/api/servers/${server.uuid}`)
         .then((res) => {
           if (!active) return;

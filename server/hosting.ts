@@ -5,6 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { getMimeType, resolveConfinedPath } from './core.ts';
 import {
+  PerServerDdosGuard,
+  hasMalformedHttpHeaders,
+  renderDdosBlockedHtml,
+} from './ddos.ts';
+import { extractClientContext } from './security.ts';
+import {
   isValidEnvKey,
   isValidGitBranch,
   normalizeServerStartup,
@@ -45,6 +51,94 @@ const serverLogs = new Map<string, string[]>();
 const serverPhases = new Map<string, RuntimePhase>();
 const streamSubscribers = new Map<string, Set<(event: ServerStreamEvent) => void>>();
 const activeBootPromises = new Map<string, Promise<void>>();
+
+export const perServerDdosGuard = new PerServerDdosGuard();
+const hostedPruneTimer = setInterval(() => {
+  perServerDdosGuard.pruneExpired();
+}, 60_000);
+hostedPruneTimer.unref();
+
+const httpLogWindowByServer = new Map<string, { second: number; count: number; suppressed: number }>();
+const dirStatsCache = new Map<string, { fileCount: number; totalBytes: number; expiresAt: number }>();
+
+export function invalidateDirectoryStats(dirPath: string): void {
+  dirStatsCache.delete(path.resolve(dirPath));
+}
+
+function appendStaticHttpAccessLog(uuid: string, line: string): void {
+  const nowSec = Math.floor(Date.now() / 1000);
+  let state = httpLogWindowByServer.get(uuid);
+  if (!state || state.second !== nowSec) {
+    if (state && state.suppressed > 0) {
+      appendLog(uuid, `[http] (+${state.suppressed} high-traffic requests suppressed to protect runtime)`);
+    }
+    state = { second: nowSec, count: 0, suppressed: 0 };
+    httpLogWindowByServer.set(uuid, state);
+  }
+  if (state.count < 8) {
+    state.count += 1;
+    appendLog(uuid, line);
+  } else {
+    state.suppressed += 1;
+  }
+}
+
+function safeStatFile(filePath: string): fs.Stats | null {
+  try {
+    return fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function streamFileSafely(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  filePath: string,
+  statusCode: number,
+  headers: Record<string, string>
+): void {
+  const stat = safeStatFile(filePath);
+  if (!stat || !stat.isFile()) {
+    if (!res.headersSent) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('404 Not Found');
+    }
+    return;
+  }
+
+  res.writeHead(statusCode, {
+    ...headers,
+    'Content-Length': String(stat.size),
+    'X-Content-Type-Options': 'nosniff',
+  });
+
+  if ((req.method || 'GET').toUpperCase() === 'HEAD') {
+    res.end();
+    return;
+  }
+
+  const stream = fs.createReadStream(filePath);
+  const cleanup = () => {
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+  };
+
+  res.once('close', cleanup);
+  res.once('error', cleanup);
+  stream.once('error', () => {
+    cleanup();
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Read Error');
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+
+  stream.pipe(res);
+}
 
 function notifySubscribers(uuid: string, event: ServerStreamEvent): void {
   const subs = streamSubscribers.get(uuid);
@@ -445,6 +539,7 @@ export async function startServerRuntime(
   }
 
   const childEnv: NodeJS.ProcessEnv = {
+    NODE_OPTIONS: '--max-old-space-size=256',
     ...safeCustomEnv,
     PORT: String(primaryAlloc.port),
     HOST: primaryAlloc.ip,
@@ -479,12 +574,68 @@ export async function startServerRuntime(
         appendLog(server.uuid, `[start] Launching static web server (${resolvedCommand})`);
 
         const httpServer = http.createServer((req, res) => {
-          const urlPath = (req.url || '/').split('?')[0];
+          const malformed = hasMalformedHttpHeaders(req.headers);
+          if (malformed) {
+            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
+            res.end('Bad Request');
+            return;
+          }
+
+          const clientCtx = extractClientContext(req);
+          const clientIp = clientCtx.ip || 'unknown';
+          const rateCheck = perServerDdosGuard.evaluateServerRequest(
+            server.uuid,
+            clientIp,
+            {
+              userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+              accept: typeof req.headers.accept === 'string' ? req.headers.accept : '',
+              allowAutoBan: !clientCtx.isLocalInternal,
+            }
+          );
+          if (!rateCheck.allowed) {
+            res.writeHead(rateCheck.statusCode, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Retry-After': String(rateCheck.retryAfterSeconds),
+              'Cache-Control': 'no-store',
+              Connection: 'close',
+            });
+            res.end(
+              renderDdosBlockedHtml(
+                rateCheck.statusCode === 503 ? 503 : 429,
+                rateCheck.retryAfterSeconds,
+                rateCheck.reason || 'server_rate_limit'
+              )
+            );
+            return;
+          }
+
+          const inFlight = perServerDdosGuard.tryAcquireServerInFlight(server.uuid, clientIp);
+          if (!inFlight.allowed) {
+            res.writeHead(503, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Retry-After': '3',
+              'Cache-Control': 'no-store',
+              Connection: 'close',
+            });
+            res.end(renderDdosBlockedHtml(503, 3, inFlight.reason || 'server_concurrency'));
+            return;
+          }
+          res.once('close', inFlight.release);
+          res.once('finish', inFlight.release);
+
+          const rawUrl = req.url || '/';
+          if (rawUrl.length > 4096) {
+            res.writeHead(414, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('URI Too Long');
+            return;
+          }
+
+          const urlPath = rawUrl.split('?')[0];
           let decoded = '/';
           try {
             decoded = decodeURIComponent(urlPath);
           } catch {
-            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
             res.end('Bad Request');
             return;
           }
@@ -494,55 +645,68 @@ export async function startServerRuntime(
             const rel = decoded === '/' ? mainHtml : decoded.replace(/^\/+/, '');
             targetPath = resolveConfinedPath(serverDir, rel);
           } catch {
-            res.writeHead(403, { 'Content-Type': 'text/plain' });
+            res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
             res.end('Forbidden');
             return;
           }
 
-          if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+          let targetStat = safeStatFile(targetPath);
+          if (targetStat?.isDirectory()) {
             targetPath = path.join(targetPath, mainHtml);
+            targetStat = safeStatFile(targetPath);
           }
 
-          if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+          if (!targetStat || !targetStat.isFile()) {
             let fallbackPath: string | null = null;
             try {
               fallbackPath = fallbackFile ? resolveConfinedPath(serverDir, fallbackFile) : null;
             } catch {
               fallbackPath = null;
             }
+            const fallbackStat = fallbackPath ? safeStatFile(fallbackPath) : null;
 
-            if (isSpa && fallbackPath && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
-              res.writeHead(200, {
+            if (isSpa && fallbackPath && fallbackStat?.isFile()) {
+              streamFileSafely(req, res, fallbackPath, 200, {
                 'Content-Type': getMimeType(fallbackPath),
                 'Cache-Control': cacheControl,
               });
-              fs.createReadStream(fallbackPath).pipe(res);
-              appendLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 200 (SPA fallback)`);
+              appendStaticHttpAccessLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 200 (SPA fallback)`);
               return;
             }
 
-            if (fallbackPath && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
-              res.writeHead(404, { 'Content-Type': getMimeType(fallbackPath) });
-              fs.createReadStream(fallbackPath).pipe(res);
+            if (fallbackPath && fallbackStat?.isFile()) {
+              streamFileSafely(req, res, fallbackPath, 404, {
+                'Content-Type': getMimeType(fallbackPath),
+              });
             } else {
               res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
               res.end('404 Not Found');
             }
-            appendLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 404`);
+            appendStaticHttpAccessLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 404`);
             return;
           }
 
           const mime = getMimeType(targetPath);
-          res.writeHead(200, {
+          streamFileSafely(req, res, targetPath, 200, {
             'Content-Type': mime,
             'Cache-Control': cacheControl,
           });
-          fs.createReadStream(targetPath).pipe(res);
-          appendLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 200`);
+          appendStaticHttpAccessLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 200`);
         });
 
+        httpServer.requestTimeout = 30_000;
+        httpServer.headersTimeout = 10_000;
         httpServer.keepAliveTimeout = 65_000;
-        httpServer.headersTimeout = 66_000;
+        httpServer.maxHeadersCount = 100;
+        httpServer.maxRequestsPerSocket = 1000;
+        httpServer.maxConnections = 500;
+        httpServer.on('clientError', (_err, socket) => {
+          if (socket.writable && !socket.destroyed) {
+            socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+          } else if (!socket.destroyed) {
+            socket.destroy();
+          }
+        });
 
         await new Promise<void>((resolve, reject) => {
           httpServer.once('error', (err) => {
@@ -726,6 +890,7 @@ export async function stopServerRuntime(uuid: string): Promise<void> {
   if (inst.httpServer) {
     await new Promise<void>((resolve) => {
       inst.httpServer!.close(() => resolve());
+      inst.httpServer!.closeAllConnections?.();
     });
   }
   if (inst.hookChild) {
@@ -754,28 +919,60 @@ export function deleteServerWorkspace(uuid: string): void {
   serverLogs.delete(uuid);
   serverPhases.delete(uuid);
   streamSubscribers.delete(uuid);
+  httpLogWindowByServer.delete(uuid);
+  perServerDdosGuard.clearServer(uuid);
   const dir = getServerDir(uuid);
+  dirStatsCache.delete(path.resolve(dir));
   if (fs.existsSync(dir)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
 export function getDirectoryStats(dirPath: string): { fileCount: number; totalBytes: number } {
-  if (!fs.existsSync(dirPath)) return { fileCount: 0, totalBytes: 0 };
+  const resolved = path.resolve(dirPath);
+  const cached = dirStatsCache.get(resolved);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { fileCount: cached.fileCount, totalBytes: cached.totalBytes };
+  }
+  if (!fs.existsSync(resolved)) return { fileCount: 0, totalBytes: 0 };
+
   let fileCount = 0;
   let totalBytes = 0;
+  let visited = 0;
+  const MAX_ENTRIES = 8000;
+
   const walk = (current: string) => {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+    if (visited >= MAX_ENTRIES) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (visited >= MAX_ENTRIES) break;
+      visited += 1;
+      if (entry.name === '.git') continue;
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
         walk(full);
       } else if (entry.isFile()) {
         fileCount += 1;
-        totalBytes += fs.statSync(full).size;
+        try {
+          totalBytes += fs.statSync(full).size;
+        } catch {
+          // file may have been removed concurrently
+        }
       }
     }
   };
-  walk(dirPath);
+  walk(resolved);
+
+  dirStatsCache.set(resolved, {
+    fileCount,
+    totalBytes,
+    expiresAt: Date.now() + 6000,
+  });
   return { fileCount, totalBytes };
 }
 

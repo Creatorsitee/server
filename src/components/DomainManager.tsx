@@ -68,10 +68,15 @@ export default function DomainManager({ uuid, allocations, onChanged }: DomainMa
   }, [uuid]);
 
   useEffect(() => {
-    if (!selectedAllocation && allocations[0]) {
-      setSelectedAllocation(`${allocations[0].ip}:${allocations[0].port}`);
+    const validAllocations = allocations.map((a) => `${a.ip}:${a.port}`);
+    if (validAllocations.length === 0) {
+      setSelectedAllocation('');
+      return;
     }
-  }, [allocations, selectedAllocation]);
+    setSelectedAllocation((prev) =>
+      prev && validAllocations.includes(prev) ? prev : validAllocations[0]
+    );
+  }, [uuid, allocations]);
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();

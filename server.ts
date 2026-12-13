@@ -22,6 +22,8 @@ import {
   deleteServerWorkspace,
   getRuntimeSnapshot,
   getServerDir,
+  invalidateDirectoryStats,
+  perServerDdosGuard,
   provisionServerWorkspace,
   restartServerRuntime,
   startServerRuntime,
@@ -52,11 +54,16 @@ import {
   createCloudflareCname,
   decodeTunnelTokenPayload,
   deleteCloudflareRecord,
-  disableZoneHttp3BestEffort,
+  diagnoseCloudflareSetup,
+  ensureZoneSslAndProtocolBestEffort,
   findZoneId,
+  findZoneInfo,
+  isCloudflareTunnelCnameTarget,
   isHostnameInRemoteTunnel,
+  normalizeTunnelCnameTarget,
   syncTunnelIngressAdd,
   syncTunnelIngressRemove,
+  verifyCloudflareTunnelTarget,
 } from './server/tunnel.ts';
 import {
   extractClientContext,
@@ -67,6 +74,15 @@ import {
   resolveIpCountry,
   type ClientRequestContext,
 } from './server/security.ts';
+import {
+  DdosGuard,
+  classifyRequestTier,
+  createEventLoopLoadShedder,
+  hasMalformedHttpHeaders,
+  isStaticPanelAssetPath,
+  renderDdosBlockedHtml,
+  wantsJsonResponse,
+} from './server/ddos.ts';
 import {
   DOCKER_IMAGES,
   getDefaultStartupConfig,
@@ -293,12 +309,25 @@ function getAuthorizedServer(req: AuthenticatedRequest, uuid: string): { server:
   return { server };
 }
 
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
 function proxyToLocalPort(req: Request, res: Response, targetPort: number, rewritePath: string): void {
   const headers: Record<string, string | string[] | undefined> = { ...req.headers };
   delete headers['content-length'];
+  delete headers['connection'];
   headers['x-forwarded-host'] = req.headers.host;
   headers['x-forwarded-proto'] = req.protocol;
 
+  let finished = false;
   const proxyReq = http.request(
     {
       hostname: '127.0.0.1',
@@ -306,21 +335,53 @@ function proxyToLocalPort(req: Request, res: Response, targetPort: number, rewri
       path: rewritePath,
       method: req.method,
       headers,
+      timeout: 20_000,
     },
     (proxyRes) => {
+      if (finished || res.writableEnded) {
+        proxyRes.resume();
+        return;
+      }
       res.status(proxyRes.statusCode || 502);
       for (const [key, val] of Object.entries(proxyRes.headers)) {
-        if (val !== undefined && key.toLowerCase() !== 'transfer-encoding') {
+        if (val !== undefined && !HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
           res.setHeader(key, val);
         }
       }
+      proxyRes.on('error', () => {
+        if (!res.writableEnded) {
+          res.destroy();
+        }
+      });
       proxyRes.pipe(res);
     }
   );
 
+  const abortUpstream = () => {
+    finished = true;
+    if (!proxyReq.destroyed) {
+      proxyReq.destroy();
+    }
+  };
+
+  proxyReq.on('timeout', () => {
+    proxyReq.destroy(new Error('Upstream request timeout'));
+  });
+
   proxyReq.on('error', () => {
+    finished = true;
     if (!res.headersSent) {
       res.status(502).send('502 Bad Gateway: Hosted server is offline or unreachable.');
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+
+  req.on('aborted', abortUpstream);
+  req.on('error', abortUpstream);
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortUpstream();
     }
   });
 
@@ -333,11 +394,120 @@ function proxyToLocalPort(req: Request, res: Response, targetPort: number, rewri
 
 async function startApplication(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', true);
+
+  const panelDdosGuard = new DdosGuard({
+    maxInFlightPerIp: 50,
+    maxGlobalInFlight: 1200,
+  });
+  const loadShedder = createEventLoopLoadShedder(650);
+  const ddosPruneTimer = setInterval(() => {
+    panelDdosGuard.pruneExpired();
+  }, 60_000);
+  ddosPruneTimer.unref();
+
+  // Security Headers, Malformed Header & URL Length Guard
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const malformed = hasMalformedHttpHeaders(req.headers);
+    if (malformed) {
+      res.setHeader('Connection', 'close');
+      res.status(400).type('text/plain; charset=utf-8').send('Bad Request');
+      return;
+    }
+    if ((req.originalUrl || '').length > 4096) {
+      res.setHeader('Connection', 'close');
+      res.status(414).type('text/plain; charset=utf-8').send('URI Too Long');
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    next();
+  });
+
+  // Anti-DDoS & Load-Shedding Middleware (runs BEFORE GeoIP, DB, Vite, and Proxy)
+  app.use((req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const ctx = extractClientContext(req);
+    req.clientContext = { ...ctx, country: null };
+    const clientIp = ctx.ip || 'unknown';
+
+    const rawHost = (req.headers.host || '').split(':')[0].toLowerCase().trim();
+    const isLikelyVhost = Boolean(
+      rawHost && rawHost !== 'localhost' && rawHost !== '127.0.0.1' && !req.path.startsWith('/api/') && !isStaticPanelAssetPath(req.path)
+    );
+
+    if (loadShedder.isOverloaded()) {
+      const hasSession = Boolean(req.headers.authorization || parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME]);
+      if (!hasSession) {
+        res.setHeader('Retry-After', '5');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Connection', 'close');
+        if (wantsJsonResponse(req)) {
+          res.status(503).json({
+            error: 'Server sedang menahan lonjakan trafik (Anti-DDoS). Coba beberapa detik lagi.',
+            code: 'DDOS_LOAD_SHED',
+          });
+          return;
+        }
+        res.status(503).type('text/html; charset=utf-8').send(renderDdosBlockedHtml(503, 5, 'load_shed'));
+        return;
+      }
+    }
+
+    const tier = classifyRequestTier(req.method, req.path, isLikelyVhost);
+    const rateDecision = panelDdosGuard.checkRateLimit(clientIp, tier, Date.now(), {
+      allowAutoBan: !ctx.isLocalInternal,
+    });
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSeconds));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Connection', 'close');
+      if (wantsJsonResponse(req)) {
+        res.status(rateDecision.statusCode).json({
+          error: `Terlalu banyak permintaan. Coba lagi dalam ${rateDecision.retryAfterSeconds} detik.`,
+          code: 'RATE_LIMITED',
+          retryAfter: rateDecision.retryAfterSeconds,
+        });
+        return;
+      }
+      res
+        .status(rateDecision.statusCode)
+        .type('text/html; charset=utf-8')
+        .send(renderDdosBlockedHtml(429, rateDecision.retryAfterSeconds, rateDecision.reason || tier));
+      return;
+    }
+
+    // SSE log streams stay open intentionally and have their own dedicated cap
+    if (req.path.endsWith('/logs/stream')) {
+      next();
+      return;
+    }
+
+    const inFlight = panelDdosGuard.tryAcquireInFlight(clientIp);
+    if (!inFlight.allowed) {
+      res.setHeader('Retry-After', '3');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Connection', 'close');
+      if (wantsJsonResponse(req)) {
+        res.status(503).json({
+          error: 'Terlalu banyak koneksi bersamaan dari IP Anda.',
+          code: 'TOO_MANY_CONCURRENT_REQUESTS',
+        });
+        return;
+      }
+      res.status(503).type('text/html; charset=utf-8').send(renderDdosBlockedHtml(503, 3, inFlight.reason || 'concurrency'));
+      return;
+    }
+    res.once('close', inFlight.release);
+    res.once('finish', inFlight.release);
+    next();
+  });
 
   // GeoIP Access Guard: allow only Indonesia (ID) & Malaysia (MY)
   app.use((req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    const ctx = extractClientContext(req);
+    const ctx = req.clientContext || { ...extractClientContext(req), country: null };
     resolveIpCountry(ctx.ip, ctx.cfCountry)
       .then((country) => {
         req.clientContext = { ...ctx, country };
@@ -345,7 +515,7 @@ async function startApplication(): Promise<void> {
           console.warn(
             `[security] Blocked non-ID/MY request: ip=${ctx.ip || 'unknown'} country=${country || 'UNKNOWN'} path=${req.path}`
           );
-          if (req.path.startsWith('/api/') || req.headers.accept?.includes('application/json')) {
+          if (wantsJsonResponse(req)) {
             res.status(403).json({
               error: 'Akses ditolak. Website ini hanya dapat diakses dari Indonesia (ID) dan Malaysia (MY).',
               code: 'GEO_BLOCKED',
@@ -363,8 +533,8 @@ async function startApplication(): Promise<void> {
       });
   });
 
-  // Virtual host routing for custom domains hitting Express directly
-  app.use((req, res, next) => {
+  // Virtual host routing for custom domains hitting Express directly (protected per-server)
+  app.use((req: AuthenticatedRequest, res, next) => {
     const rawHost = (req.headers.host || '').split(':')[0].toLowerCase().trim();
     if (rawHost && rawHost !== 'localhost' && rawHost !== '127.0.0.1') {
       const db = readDb();
@@ -372,6 +542,51 @@ async function startApplication(): Promise<void> {
       if (matched) {
         const parsed = parseAllocation(matched.allocation);
         if (parsed) {
+          const ctx = req.clientContext || { ...extractClientContext(req), country: null };
+          const clientIp = ctx.ip || 'unknown';
+          const serverDecision = perServerDdosGuard.evaluateServerRequest(
+            matched.server_uuid,
+            clientIp,
+            {
+              userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+              accept: typeof req.headers.accept === 'string' ? req.headers.accept : '',
+              allowAutoBan: !ctx.isLocalInternal,
+            }
+          );
+          if (!serverDecision.allowed) {
+            res.setHeader('Retry-After', String(serverDecision.retryAfterSeconds));
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('Connection', 'close');
+            res
+              .status(serverDecision.statusCode)
+              .type('text/html; charset=utf-8')
+              .send(
+                renderDdosBlockedHtml(
+                  serverDecision.statusCode === 503 ? 503 : 429,
+                  serverDecision.retryAfterSeconds,
+                  serverDecision.reason || 'server_rate_limit'
+                )
+              );
+            return;
+          }
+
+          const serverInFlight = perServerDdosGuard.tryAcquireServerInFlight(
+            matched.server_uuid,
+            clientIp
+          );
+          if (!serverInFlight.allowed) {
+            res.setHeader('Retry-After', '3');
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('Connection', 'close');
+            res
+              .status(503)
+              .type('text/html; charset=utf-8')
+              .send(renderDdosBlockedHtml(503, 3, serverInFlight.reason || 'server_concurrency'));
+            return;
+          }
+          res.once('close', serverInFlight.release);
+          res.once('finish', serverInFlight.release);
+
           proxyToLocalPort(req, res, parsed.port, req.originalUrl);
           return;
         }
@@ -648,6 +863,13 @@ async function startApplication(): Promise<void> {
     });
   });
 
+  const sseByIp = new Map<string, number>();
+  const sseByServer = new Map<string, number>();
+  let totalSseCount = 0;
+  const MAX_SSE_PER_IP = 15;
+  const MAX_SSE_PER_SERVER = 20;
+  const MAX_SSE_TOTAL = 250;
+
   app.get('/api/servers/:uuid/logs/stream', requireAuth, (req: AuthenticatedRequest, res) => {
     const authRes = getAuthorizedServer(req, String(req.params.uuid));
     if ('error' in authRes) {
@@ -656,15 +878,36 @@ async function startApplication(): Promise<void> {
     }
 
     const uuid = authRes.server.uuid;
+    const clientIp = req.clientContext?.ip || 'unknown';
+    const currentIpSse = sseByIp.get(clientIp) || 0;
+    const currentServerSse = sseByServer.get(uuid) || 0;
+    if (
+      totalSseCount >= MAX_SSE_TOTAL ||
+      currentIpSse >= MAX_SSE_PER_IP ||
+      currentServerSse >= MAX_SSE_PER_SERVER
+    ) {
+      res.status(429).json({ error: 'Terlalu banyak koneksi log stream aktif pada server ini.' });
+      return;
+    }
+
+    totalSseCount += 1;
+    sseByIp.set(clientIp, currentIpSse + 1);
+    sseByServer.set(uuid, currentServerSse + 1);
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
+    let closed = false;
     const writeEvent = (payload: unknown) => {
-      if (res.writableEnded) return;
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (closed || res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        cleanup();
+      }
     };
 
     const snapshot = getRuntimeSnapshot(uuid);
@@ -680,15 +923,41 @@ async function startApplication(): Promise<void> {
     });
 
     const keepAlive = setInterval(() => {
-      if (!res.writableEnded) {
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup();
+        return;
+      }
+      try {
         res.write(': ping\n\n');
+      } catch {
+        cleanup();
       }
     }, 15000);
+    keepAlive.unref();
 
-    req.on('close', () => {
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(keepAlive);
       unsubscribe();
-    });
+      totalSseCount = Math.max(0, totalSseCount - 1);
+      const count = sseByIp.get(clientIp) || 0;
+      if (count <= 1) {
+        sseByIp.delete(clientIp);
+      } else {
+        sseByIp.set(clientIp, count - 1);
+      }
+      const srvCount = sseByServer.get(uuid) || 0;
+      if (srvCount <= 1) {
+        sseByServer.delete(uuid);
+      } else {
+        sseByServer.set(uuid, srvCount - 1);
+      }
+    };
+
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+    res.once('error', cleanup);
   });
 
   app.post('/api/servers/:uuid/logs/clear', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -987,17 +1256,21 @@ async function startApplication(): Promise<void> {
       res.status(403).json({ error: 'Invalid file path.' });
       return;
     }
-    if (!fs.existsSync(targetFile) || !fs.statSync(targetFile).isFile()) {
+    try {
+      const stat = fs.statSync(targetFile);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'File not found.' });
+        return;
+      }
+      if (stat.size > 2 * 1024 * 1024) {
+        res.status(413).json({ error: 'File is too large for inline editor (max 2MB).' });
+        return;
+      }
+      const content = fs.readFileSync(targetFile, 'utf8');
+      res.json({ path: relPath, content });
+    } catch {
       res.status(404).json({ error: 'File not found.' });
-      return;
     }
-    const stat = fs.statSync(targetFile);
-    if (stat.size > 2 * 1024 * 1024) {
-      res.status(413).json({ error: 'File is too large for inline editor (max 2MB).' });
-      return;
-    }
-    const content = fs.readFileSync(targetFile, 'utf8');
-    res.json({ path: relPath, content });
   });
 
   app.put('/api/servers/:uuid/files/content', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1020,9 +1293,14 @@ async function startApplication(): Promise<void> {
       res.status(403).json({ error: 'Invalid file path.' });
       return;
     }
-    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-    fs.writeFileSync(targetFile, content, 'utf8');
-    res.json({ message: 'File saved.' });
+    try {
+      fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+      fs.writeFileSync(targetFile, content, 'utf8');
+      invalidateDirectoryStats(serverDir);
+      res.json({ message: 'File saved.' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to write file.' });
+    }
   });
 
   app.post('/api/servers/:uuid/files/folder', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1044,8 +1322,13 @@ async function startApplication(): Promise<void> {
       res.status(403).json({ error: 'Invalid folder path.' });
       return;
     }
-    fs.mkdirSync(targetDir, { recursive: true });
-    res.status(201).json({ message: 'Folder created.' });
+    try {
+      fs.mkdirSync(targetDir, { recursive: true });
+      invalidateDirectoryStats(serverDir);
+      res.status(201).json({ message: 'Folder created.' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create folder.' });
+    }
   });
 
   app.post('/api/servers/:uuid/files/upload', requireAuth, upload.array('files', 50), (req: AuthenticatedRequest, res) => {
@@ -1070,22 +1353,26 @@ async function startApplication(): Promise<void> {
       return;
     }
 
-    const uploadedNames: string[] = [];
-    for (const file of files) {
-      const cleanName = path.basename(file.originalname || 'file');
-      let destPath: string;
-      try {
-        destPath = resolveConfinedPath(uploadBaseDir, cleanName);
-      } catch {
-        res.status(403).json({ error: `Invalid filename: ${cleanName}` });
-        return;
+    try {
+      const uploadedNames: string[] = [];
+      for (const file of files) {
+        const cleanName = path.basename(file.originalname || 'file');
+        let destPath: string;
+        try {
+          destPath = resolveConfinedPath(uploadBaseDir, cleanName);
+        } catch {
+          res.status(403).json({ error: `Invalid filename: ${cleanName}` });
+          return;
+        }
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, file.buffer);
+        uploadedNames.push(cleanName);
       }
-      fs.mkdirSync(path.dirname(destPath), { recursive: true });
-      fs.writeFileSync(destPath, file.buffer);
-      uploadedNames.push(cleanName);
+      invalidateDirectoryStats(serverDir);
+      res.status(201).json({ uploaded: uploadedNames });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
     }
-
-    res.status(201).json({ uploaded: uploadedNames });
   });
 
   app.post('/api/servers/:uuid/files/rename', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1114,9 +1401,14 @@ async function startApplication(): Promise<void> {
       res.status(404).json({ error: 'Source not found.' });
       return;
     }
-    fs.mkdirSync(path.dirname(toAbs), { recursive: true });
-    fs.renameSync(fromAbs, toAbs);
-    res.json({ message: 'Renamed.' });
+    try {
+      fs.mkdirSync(path.dirname(toAbs), { recursive: true });
+      fs.renameSync(fromAbs, toAbs);
+      invalidateDirectoryStats(serverDir);
+      res.json({ message: 'Renamed.' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Rename failed.' });
+    }
   });
 
   app.get('/api/servers/:uuid/files/download', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1134,11 +1426,21 @@ async function startApplication(): Promise<void> {
       res.status(403).json({ error: 'Invalid path.' });
       return;
     }
-    if (!fs.existsSync(targetFile) || !fs.statSync(targetFile).isFile()) {
+    try {
+      const stat = fs.statSync(targetFile);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'File not found.' });
+        return;
+      }
+    } catch {
       res.status(404).json({ error: 'File not found.' });
       return;
     }
-    res.download(targetFile, path.basename(targetFile));
+    res.download(targetFile, path.basename(targetFile), (err) => {
+      if (err && !res.headersSent) {
+        res.status(500).json({ error: 'Failed to download file.' });
+      }
+    });
   });
 
   app.delete('/api/servers/:uuid/files', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1168,8 +1470,13 @@ async function startApplication(): Promise<void> {
       res.status(404).json({ error: 'File or folder not found.' });
       return;
     }
-    fs.rmSync(targetPath, { recursive: true, force: true });
-    res.json({ message: 'Deleted.' });
+    try {
+      fs.rmSync(targetPath, { recursive: true, force: true });
+      invalidateDirectoryStats(serverDir);
+      res.json({ message: 'Deleted.' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Delete failed.' });
+    }
   });
 
   app.post('/api/servers/:uuid/files/copy', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1184,7 +1491,9 @@ async function startApplication(): Promise<void> {
       return;
     }
     try {
-      const copiedPath = copyServerEntry(getServerDir(authRes.server.uuid), relPath);
+      const serverDir = getServerDir(authRes.server.uuid);
+      const copiedPath = copyServerEntry(serverDir, relPath);
+      invalidateDirectoryStats(serverDir);
       res.status(201).json({ path: copiedPath });
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode || 400;
@@ -1226,7 +1535,9 @@ async function startApplication(): Promise<void> {
       return;
     }
     try {
-      const moved = moveServerEntries(getServerDir(authRes.server.uuid), files, destination);
+      const serverDir = getServerDir(authRes.server.uuid);
+      const moved = moveServerEntries(serverDir, files, destination);
+      invalidateDirectoryStats(serverDir);
       res.json({ moved });
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode || 400;
@@ -1244,7 +1555,9 @@ async function startApplication(): Promise<void> {
     const files = Array.isArray(req.body?.files) ? (req.body.files as string[]) : [];
     const format = req.body?.format === 'zip' ? 'zip' : 'tar.gz';
     try {
-      const archive = await archiveServerEntries(getServerDir(authRes.server.uuid), root, files, format);
+      const serverDir = getServerDir(authRes.server.uuid);
+      const archive = await archiveServerEntries(serverDir, root, files, format);
+      invalidateDirectoryStats(serverDir);
       res.status(201).json(archive);
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode || 400;
@@ -1264,7 +1577,9 @@ async function startApplication(): Promise<void> {
       return;
     }
     try {
-      const result = await unarchiveServerEntry(getServerDir(authRes.server.uuid), file);
+      const serverDir = getServerDir(authRes.server.uuid);
+      const result = await unarchiveServerEntry(serverDir, file);
+      invalidateDirectoryStats(serverDir);
       res.json(result);
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode || 400;
@@ -1284,7 +1599,9 @@ async function startApplication(): Promise<void> {
       return;
     }
     try {
-      const deleted = deleteServerEntries(getServerDir(authRes.server.uuid), files);
+      const serverDir = getServerDir(authRes.server.uuid);
+      const deleted = deleteServerEntries(serverDir, files);
+      invalidateDirectoryStats(serverDir);
       res.json({ deleted });
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode || 400;
@@ -1418,8 +1735,11 @@ async function startApplication(): Promise<void> {
     }
 
     let zoneId = '';
+    let zoneAccountId: string | undefined;
     try {
-      zoneId = await findZoneId(chosenRoot, auth);
+      const zoneInfo = await findZoneInfo(chosenRoot, auth);
+      zoneId = zoneInfo?.id || '';
+      zoneAccountId = zoneInfo?.accountId;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Cloudflare zone lookup failed.';
       res.status(422).json({ error: msg });
@@ -1433,9 +1753,20 @@ async function startApplication(): Promise<void> {
       return;
     }
 
+    const normalizedTunnelCname = normalizeTunnelCnameTarget(cf.tunnel_cname);
+    try {
+      await verifyCloudflareTunnelTarget(normalizedTunnelCname, zoneAccountId, cf.account_id, auth);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cloudflare Tunnel verification failed.';
+      res.status(422).json({ error: msg });
+      return;
+    }
+
+    await ensureZoneSslAndProtocolBestEffort(zoneId, auth);
+
     let cfRecordId = '';
     try {
-      cfRecordId = await createCloudflareCname(zoneId, domain, cf.tunnel_cname, auth);
+      cfRecordId = await createCloudflareCname(zoneId, domain, normalizedTunnelCname, auth);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Cloudflare DNS record creation failed.';
       console.error(`[webdomains] createCloudflareCname error for ${domain}:`, msg);
@@ -1481,9 +1812,8 @@ async function startApplication(): Promise<void> {
 
     db.domains.push(newRecord);
     writeDb(db);
-    await disableZoneHttp3BestEffort(zoneId, auth);
     res.status(201).json({
-      message: `Subdomain ${domain} aktif dan siap diakses lewat HTTPS.`,
+      message: `Subdomain ${domain} aktif. Tunggu 10–30 detik untuk propagasi DNS Cloudflare jika belum langsung terbuka.`,
       domain: newRecord,
     });
   });
@@ -1568,10 +1898,17 @@ async function startApplication(): Promise<void> {
     }
     if (cfEmail) cf.email = cfEmail;
     if (tunnelCname) {
-      cf.tunnel_cname = tunnelCname;
-      const cnameMatch = tunnelCname
-        .toLowerCase()
-        .match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.cfargotunnel\.com$/);
+      const normalizedCname = normalizeTunnelCnameTarget(tunnelCname);
+      if (!normalizedCname || !validateDomainHostname(normalizedCname)) {
+        res.status(422).json({
+          error: 'Format Tunnel CNAME Target tidak valid. Contoh: <TUNNEL-ID>.cfargotunnel.com',
+        });
+        return;
+      }
+      cf.tunnel_cname = normalizedCname;
+      const cnameMatch = normalizedCname.match(
+        /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(?:fed-)?cfargotunnel\.com$/
+      );
       if (cnameMatch && !tunnelToken) {
         cf.tunnel_id = cnameMatch[1];
       }
@@ -1585,7 +1922,7 @@ async function startApplication(): Promise<void> {
       cf.encrypted_tunnel_token = encryptSecret(tunnelToken, secret);
       cf.account_id = decoded.accountId;
       cf.tunnel_id = decoded.tunnelId;
-      if (!cf.tunnel_cname) {
+      if (!cf.tunnel_cname || isCloudflareTunnelCnameTarget(cf.tunnel_cname)) {
         cf.tunnel_cname = `${decoded.tunnelId}.cfargotunnel.com`;
       }
     }
@@ -1637,7 +1974,7 @@ async function startApplication(): Promise<void> {
         });
         return;
       }
-      await disableZoneHttp3BestEffort(zoneId, auth);
+      await ensureZoneSslAndProtocolBestEffort(zoneId, auth);
     } catch (err) {
       res.status(422).json({
         error: err instanceof Error ? err.message : 'Gagal memeriksa domain di Cloudflare.',
@@ -1671,6 +2008,28 @@ async function startApplication(): Promise<void> {
     });
   });
 
+  app.post('/api/application/extensions/webdomains/diagnose', requireAdmin, async (_req, res) => {
+    const db = readDb();
+    const cf = db.cf_config;
+    if (!cf.encrypted_api_key) {
+      res.status(400).json({ error: 'Simpan Cloudflare API Key / Token terlebih dahulu.' });
+      return;
+    }
+    let auth;
+    try {
+      auth = buildCloudflareAuth(cf);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to decrypt API Key.' });
+      return;
+    }
+    try {
+      const items = await diagnoseCloudflareSetup(cf, db.domains, auth);
+      res.json({ items });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Diagnostic check failed.' });
+    }
+  });
+
   // --- SEO Routes (/robots.txt & /sitemap.xml) ---
   const resolveBaseUrl = (req: Request): string => {
     const configured = (process.env.APP_URL || '').trim();
@@ -1694,6 +2053,11 @@ async function startApplication(): Promise<void> {
     res.type('application/xml; charset=utf-8').send(xml);
   });
 
+  // Explicit 404 JSON for unknown /api/* routes so they never fall through to SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // --- Vite / Static Frontend Serving ---
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1710,23 +2074,69 @@ async function startApplication(): Promise<void> {
   }
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('Unhandled Express error:', err);
-    if (!res.headersSent) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Internal server error.',
-      });
+    if (res.headersSent) return;
+    if (err instanceof multer.MulterError) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      const msg =
+        err.code === 'LIMIT_FILE_SIZE'
+          ? 'File terlalu besar (maksimal 50MB per file).'
+          : err.code === 'LIMIT_FILE_COUNT'
+          ? 'Terlalu banyak file sekaligus (maksimal 50 file).'
+          : err.message;
+      res.status(status).json({ error: msg });
+      return;
     }
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'Format JSON tidak valid.' });
+      return;
+    }
+    console.error('Unhandled Express error:', err);
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Internal server error.',
+    });
   });
 
   await bootPersistedServers();
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = http.createServer(app);
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 65_000;
+  server.maxHeadersCount = 100;
+  server.maxRequestsPerSocket = 1000;
+  server.maxConnections = 1500;
+  server.on('clientError', (_err, socket) => {
+    if (socket.writable && !socket.destroyed) {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    } else if (!socket.destroyed) {
+      socket.destroy();
+    }
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`cmnty running on http://0.0.0.0:${PORT}`);
   });
 }
 
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled promise rejection:', reason);
+});
+
+const TRANSIENT_SOCKET_ERROR_CODES = new Set([
+  'EPIPE',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_PREMATURE_CLOSE',
+]);
+
+process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+  if (err && typeof err.code === 'string' && TRANSIENT_SOCKET_ERROR_CODES.has(err.code)) {
+    console.warn(`[runtime] Ignored transient socket error (${err.code}): ${err.message}`);
+    return;
+  }
+  console.error('Uncaught fatal exception:', err);
+  process.exit(1);
 });
 
 startApplication().catch((err) => {

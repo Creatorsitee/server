@@ -85,6 +85,18 @@ export function ensureStorageDirs(): void {
   fs.mkdirSync(SERVERS_ROOT, { recursive: true });
 }
 
+let cachedDb: PanelDatabase | null = null;
+let cachedDbMtimeMs = -1;
+
+function cloneDb(db: PanelDatabase): PanelDatabase {
+  return structuredClone(db);
+}
+
+export function resetDbCacheForTest(): void {
+  cachedDb = null;
+  cachedDbMtimeMs = -1;
+}
+
 export function ensurePanelSecrets(secretsFile = SECRETS_PATH): PanelSecrets {
   fs.mkdirSync(path.dirname(secretsFile), { recursive: true });
   let existing: Partial<PanelSecrets> = {};
@@ -106,12 +118,21 @@ export function ensurePanelSecrets(secretsFile = SECRETS_PATH): PanelSecrets {
       : crypto.randomBytes(32).toString('hex');
 
   if (existing.sessionSecret !== sessionSecret || existing.encryptionKey !== encryptionKey) {
-    const tmpPath = `${secretsFile}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify({ sessionSecret, encryptionKey }, null, 2), {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    fs.renameSync(tmpPath, secretsFile);
+    const tmpPath = `${secretsFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify({ sessionSecret, encryptionKey }, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, secretsFile);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
   }
 
   return { sessionSecret, encryptionKey };
@@ -120,28 +141,57 @@ export function ensurePanelSecrets(secretsFile = SECRETS_PATH): PanelSecrets {
 export function readDb(): PanelDatabase {
   ensureStorageDirs();
   if (!fs.existsSync(DB_PATH)) {
-    return { users: [], servers: [], domains: [], cf_config: {}, registration_ips: [] };
+    cachedDb = { users: [], servers: [], domains: [], cf_config: {}, registration_ips: [] };
+    cachedDbMtimeMs = -1;
+    return cloneDb(cachedDb);
   }
   try {
+    const stat = fs.statSync(DB_PATH);
+    if (cachedDb && stat.mtimeMs === cachedDbMtimeMs) {
+      return cloneDb(cachedDb);
+    }
     const raw = fs.readFileSync(DB_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PanelDatabase>;
-    return {
+    cachedDb = {
       users: Array.isArray(parsed.users) ? parsed.users : [],
       servers: Array.isArray(parsed.servers) ? parsed.servers : [],
       domains: Array.isArray(parsed.domains) ? parsed.domains : [],
       cf_config: parsed.cf_config && typeof parsed.cf_config === 'object' ? parsed.cf_config : {},
       registration_ips: Array.isArray(parsed.registration_ips) ? parsed.registration_ips : [],
     };
+    cachedDbMtimeMs = stat.mtimeMs;
+    return cloneDb(cachedDb);
   } catch {
-    return { users: [], servers: [], domains: [], cf_config: {}, registration_ips: [] };
+    return cachedDb
+      ? cloneDb(cachedDb)
+      : { users: [], servers: [], domains: [], cf_config: {}, registration_ips: [] };
   }
 }
 
 export function writeDb(db: PanelDatabase): void {
   ensureStorageDirs();
-  const tmpPath = `${DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, DB_PATH);
+  const snapshot = cloneDb(db);
+  const tmpPath = `${DB_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, DB_PATH);
+    cachedDb = snapshot;
+    try {
+      cachedDbMtimeMs = fs.statSync(DB_PATH).mtimeMs;
+    } catch {
+      cachedDbMtimeMs = Date.now();
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
 }
 
 export function getSessionSecret(): string {

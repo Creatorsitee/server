@@ -20,6 +20,9 @@ export default function WebDomainAdmin({ user }: WebDomainAdminProps) {
   const [removingRoot, setRemovingRoot] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [rootNotice, setRootNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [diagItems, setDiagItems] = useState<Array<{ scope: string; status: 'ok' | 'warning' | 'error'; detail: string }> | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!user.rootAdmin) {
@@ -116,6 +119,22 @@ export default function WebDomainAdmin({ user }: WebDomainAdminProps) {
       .finally(() => setRemovingRoot(null));
   };
 
+  const handleDiagnose = () => {
+    setDiagnosing(true);
+    setDiagError(null);
+    apiRequest<{ items: Array<{ scope: string; status: 'ok' | 'warning' | 'error'; detail: string }> }>(
+      '/api/application/extensions/webdomains/diagnose',
+      { method: 'POST' }
+    )
+      .then((res) => {
+        setDiagItems(res.items || []);
+      })
+      .catch((err) => {
+        setDiagError(err instanceof Error ? err.message : 'Gagal memeriksa koneksi Cloudflare.');
+      })
+      .finally(() => setDiagnosing(false));
+  };
+
   if (!user.rootAdmin) return <p className="p-6 text-red-500">Unauthorized.</p>;
   if (loading) return <p className="p-6 text-neutral-400">Loading...</p>;
 
@@ -200,14 +219,49 @@ export default function WebDomainAdmin({ user }: WebDomainAdminProps) {
               Diambil dari Cloudflare Zero Trust → Tunnels jika memakai Tunnel Token dari web Cloudflare.
             </p>
           </div>
-          <button
-            type="submit"
-            disabled={saving}
-            className="w-full sm:w-auto min-h-[42px] bg-green-600 hover:bg-green-500 text-white px-6 py-2 rounded text-sm font-semibold disabled:opacity-50 transition"
-          >
-            {saving ? 'Saving...' : 'Save'}
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full sm:w-auto min-h-[42px] bg-green-600 hover:bg-green-500 text-white px-6 py-2 rounded text-sm font-semibold disabled:opacity-50 transition"
+            >
+              {saving ? 'Saving...' : 'Save'}
+            </button>
+            <button
+              type="button"
+              disabled={diagnosing}
+              onClick={handleDiagnose}
+              className="w-full sm:w-auto min-h-[42px] bg-neutral-700 hover:bg-neutral-600 text-neutral-100 px-4 py-2 rounded text-sm font-medium disabled:opacity-50 transition"
+            >
+              {diagnosing ? 'Memeriksa...' : 'Cek Koneksi Cloudflare'}
+            </button>
+          </div>
         </form>
+
+        {diagError && (
+          <div role="alert" className="mt-4 p-3 rounded text-sm border bg-red-900/50 border-red-500 text-red-200">
+            {diagError}
+          </div>
+        )}
+
+        {diagItems && (
+          <div className="mt-4 space-y-2">
+            {diagItems.map((item, idx) => (
+              <div
+                key={`${item.scope}-${idx}`}
+                className={`p-3 rounded text-xs border ${
+                  item.status === 'ok'
+                    ? 'bg-green-900/25 border-green-700/70 text-green-200'
+                    : item.status === 'warning'
+                    ? 'bg-yellow-900/30 border-yellow-700/70 text-yellow-200'
+                    : 'bg-red-900/35 border-red-600/80 text-red-200'
+                }`}
+              >
+                <span className="font-mono font-semibold">{item.scope}:</span> {item.detail}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700">
