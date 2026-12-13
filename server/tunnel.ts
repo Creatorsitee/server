@@ -321,11 +321,15 @@ async function syncLocalConfigAdd(hostname: string, port: number): Promise<void>
       throw new Error(`Invalid tunnel ingress rule: ${err instanceof Error ? err.message : 'validation failed'}`);
     }
   }
-  try {
-    await execFileAsync('systemctl', ['restart', 'cloudflared']);
-  } catch {
-    // Non-systemd container fallback: managed daemon or external supervisor
-  }
+  scheduleCloudflaredRestart();
+}
+
+function scheduleCloudflaredRestart(): void {
+  setTimeout(() => {
+    execFile('systemctl', ['restart', 'cloudflared'], () => {
+      // ignore if systemd is not active or non-root
+    });
+  }, 500);
 }
 
 async function syncLocalConfigRemove(hostname: string): Promise<void> {
@@ -334,11 +338,7 @@ async function syncLocalConfigRemove(hostname: string): Promise<void> {
   const next = removeIngressRuleFromYaml(previous, hostname);
   if (next !== previous) {
     fs.writeFileSync(LOCAL_CLOUDFLARED_CONFIG, next, 'utf8');
-    try {
-      await execFileAsync('systemctl', ['restart', 'cloudflared']);
-    } catch {
-      // ignore if systemd is not active
-    }
+    scheduleCloudflaredRestart();
   }
 }
 

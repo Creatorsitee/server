@@ -992,7 +992,10 @@ async function startApplication(): Promise<void> {
     const tunnelCname = typeof req.body?.tunnel_cname === 'string' ? req.body.tunnel_cname.trim() : '';
     const tunnelToken = typeof req.body?.tunnel_token === 'string' ? req.body.tunnel_token.trim() : '';
 
-    if (cfKey) cf.encrypted_api_key = encryptSecret(cfKey, secret);
+    if (cfKey) {
+      cf.encrypted_api_key = encryptSecret(cfKey, secret);
+      cf.auth_mode = /^[a-f0-9]{32,38}$/i.test(cfKey) ? 'global_key' : 'api_token';
+    }
     if (cfEmail) cf.email = cfEmail;
     if (tunnelCname) {
       cf.tunnel_cname = tunnelCname;
@@ -1065,12 +1068,25 @@ async function startApplication(): Promise<void> {
     });
   }
 
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled Express error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Internal server error.',
+      });
+    }
+  });
+
   await bootPersistedServers();
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`cmnty running on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
 
 startApplication().catch((err) => {
   console.error('Fatal startup error:', err);
