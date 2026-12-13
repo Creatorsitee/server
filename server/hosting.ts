@@ -3,6 +3,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { getMimeType, resolveConfinedPath } from './core.ts';
+import {
+  isValidEnvKey,
+  normalizeServerStartup,
+  parseSafeStartupInvocation,
+  resolveStartupCommand,
+  validateGitAddress,
+} from './startup.ts';
 import { readDb, SERVERS_ROOT, writeDb, type VpsServerRecord } from './store.ts';
 
 interface RunningInstance {
@@ -31,7 +38,51 @@ export function getServerDir(uuid: string): string {
   return resolveConfinedPath(SERVERS_ROOT, uuid);
 }
 
-export function provisionServerWorkspace(uuid: string, name: string, runtime: 'static' | 'node'): void {
+function runHookCommand(
+  uuid: string,
+  command: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    appendLog(uuid, `container@cmnty~ ${command} ${args.join(' ')}`);
+    const proc = spawn(command, args, {
+      cwd,
+      env,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+        appendLog(uuid, line);
+      }
+    });
+
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+        appendLog(uuid, line);
+      }
+    });
+
+    proc.on('error', (err) => reject(err));
+    proc.on('exit', (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`${command} exited with status code ${code ?? 'unknown'}.`));
+      }
+    });
+  });
+}
+
+export function provisionServerWorkspace(
+  uuid: string,
+  name: string,
+  runtime: 'static' | 'node',
+  entryFile?: string
+): void {
   const dir = getServerDir(uuid);
   fs.mkdirSync(dir, { recursive: true });
   const existing = fs.readdirSync(dir);
@@ -62,14 +113,17 @@ export function provisionServerWorkspace(uuid: string, name: string, runtime: 's
 </body>
 </html>
 `;
-    fs.writeFileSync(path.join(dir, 'index.html'), html, 'utf8');
+    const targetFile = entryFile && !entryFile.includes('/') ? entryFile : 'index.html';
+    fs.writeFileSync(path.join(dir, targetFile), html, 'utf8');
   } else {
     const safeTitle = name.replace(/['"\\`]/g, '');
+    const mainFile = (entryFile || 'index.js').trim() || 'index.js';
     const pkg = {
       name: safeTitle.toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'web-app',
       version: '1.0.0',
+      main: mainFile,
       type: 'module',
-      scripts: { start: 'node server.js' },
+      scripts: { start: `node ${mainFile}` },
     };
     const appCode = `import http from 'node:http';
 
@@ -93,7 +147,9 @@ server.listen(port, host, () => {
 });
 `;
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg, null, 2), 'utf8');
-    fs.writeFileSync(path.join(dir, 'server.js'), appCode, 'utf8');
+    const mainAbs = resolveConfinedPath(dir, mainFile);
+    fs.mkdirSync(path.dirname(mainAbs), { recursive: true });
+    fs.writeFileSync(mainAbs, appCode, 'utf8');
   }
 }
 
@@ -109,6 +165,14 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
   const serverDir = getServerDir(server.uuid);
   fs.mkdirSync(serverDir, { recursive: true });
 
+  const startup = normalizeServerStartup(server);
+  const resolvedCommand = resolveStartupCommand(
+    startup.startupCommand,
+    startup.variables,
+    primaryAlloc.port
+  );
+  const invocation = parseSafeStartupInvocation(resolvedCommand, server.runtime, serverDir);
+
   const instance: RunningInstance = {
     uuid: server.uuid,
     port: primaryAlloc.port,
@@ -119,6 +183,11 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
   instances.set(server.uuid, instance);
 
   if (server.runtime === 'static') {
+    const mainHtml = invocation.resolvedEntryFile || startup.variables.MAIN_FILE || 'index.html';
+    const isSpa = startup.dockerImage.endsWith(':spa');
+    const fallbackFile = (startup.variables.FALLBACK_FILE || (isSpa ? mainHtml : '404.html')).trim();
+    const cacheControl = (startup.variables.CACHE_CONTROL || 'no-cache').trim() || 'no-cache';
+
     const httpServer = http.createServer((req, res) => {
       const urlPath = (req.url || '/').split('?')[0];
       let decoded = '/';
@@ -132,7 +201,7 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
 
       let targetPath: string;
       try {
-        const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+        const rel = decoded === '/' ? mainHtml : decoded.replace(/^\/+/, '');
         targetPath = resolveConfinedPath(serverDir, rel);
       } catch {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
@@ -141,14 +210,30 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
       }
 
       if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
-        targetPath = path.join(targetPath, 'index.html');
+        targetPath = path.join(targetPath, mainHtml);
       }
 
       if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
-        const custom404 = path.join(serverDir, '404.html');
-        if (fs.existsSync(custom404) && fs.statSync(custom404).isFile()) {
-          res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
-          fs.createReadStream(custom404).pipe(res);
+        let fallbackPath: string | null = null;
+        try {
+          fallbackPath = fallbackFile ? resolveConfinedPath(serverDir, fallbackFile) : null;
+        } catch {
+          fallbackPath = null;
+        }
+
+        if (isSpa && fallbackPath && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
+          res.writeHead(200, {
+            'Content-Type': getMimeType(fallbackPath),
+            'Cache-Control': cacheControl,
+          });
+          fs.createReadStream(fallbackPath).pipe(res);
+          appendLog(server.uuid, `${req.method || 'GET'} ${decoded} -> 200 (SPA fallback)`);
+          return;
+        }
+
+        if (fallbackPath && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
+          res.writeHead(404, { 'Content-Type': getMimeType(fallbackPath) });
+          fs.createReadStream(fallbackPath).pipe(res);
         } else {
           res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('404 Not Found');
@@ -160,7 +245,7 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
       const mime = getMimeType(targetPath);
       res.writeHead(200, {
         'Content-Type': mime,
-        'Cache-Control': 'no-cache',
+        'Cache-Control': cacheControl,
       });
       fs.createReadStream(targetPath).pipe(res);
       appendLog(server.uuid, `${req.method || 'GET'} ${decoded} -> 200`);
@@ -174,52 +259,115 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
       });
       httpServer.listen(primaryAlloc.port, primaryAlloc.ip, () => {
         instance.httpServer = httpServer;
+        appendLog(server.uuid, `container@cmnty~ ${resolvedCommand}`);
         appendLog(server.uuid, `Static web server listening on http://${primaryAlloc.ip}:${primaryAlloc.port}`);
         resolve();
       });
     });
-  } else {
-    const entry = server.entryFile || 'server.js';
-    const entryPath = resolveConfinedPath(serverDir, entry);
-    if (!fs.existsSync(entryPath)) {
-      instances.delete(server.uuid);
-      throw new Error(`Entry file "${entry}" not found in server directory.`);
+    return;
+  }
+
+  // Node.js runtime startup sequence (Pterodactyl style)
+  const safeCustomEnv: Record<string, string> = {};
+  if (startup.customEnv) {
+    for (const [k, v] of Object.entries(startup.customEnv)) {
+      if (isValidEnvKey(k) && typeof v === 'string') {
+        safeCustomEnv[k] = v;
+      }
+    }
+  }
+
+  const childEnv: NodeJS.ProcessEnv = {
+    ...safeCustomEnv,
+    PORT: String(primaryAlloc.port),
+    HOST: primaryAlloc.ip,
+    SERVER_PORT: String(primaryAlloc.port),
+    SERVER_IP: primaryAlloc.ip,
+    NODE_ENV: startup.variables.NODE_ENV === 'development' ? 'development' : 'production',
+    MAIN_FILE: startup.variables.MAIN_FILE || server.entryFile || 'index.js',
+    PATH: process.env.PATH || '',
+  };
+
+  try {
+    // Optional Pterodactyl Auto-Update git pull hook
+    if (startup.variables.AUTO_UPDATE === '1') {
+      const gitDir = path.join(serverDir, '.git');
+      if (fs.existsSync(gitDir)) {
+        await runHookCommand(server.uuid, 'git', ['pull'], serverDir, childEnv);
+      } else if (startup.variables.GIT_ADDRESS) {
+        const validGitUrl = validateGitAddress(startup.variables.GIT_ADDRESS);
+        if (validGitUrl && fs.readdirSync(serverDir).length === 0) {
+          const cloneArgs = ['clone'];
+          if (startup.variables.BRANCH && /^[a-zA-Z0-9._/-]+$/.test(startup.variables.BRANCH)) {
+            cloneArgs.push('-b', startup.variables.BRANCH);
+          }
+          cloneArgs.push(validGitUrl, '.');
+          await runHookCommand(server.uuid, 'git', cloneArgs, serverDir, childEnv);
+        }
+      }
     }
 
-    const child = spawn(process.execPath, [entryPath], {
-      cwd: serverDir,
-      env: {
-        PORT: String(primaryAlloc.port),
-        HOST: primaryAlloc.ip,
-        NODE_ENV: 'production',
-        PATH: process.env.PATH || '',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    instance.child = child;
-    appendLog(server.uuid, `Started Node.js process (PID ${child.pid ?? 'unknown'}) on ${primaryAlloc.ip}:${primaryAlloc.port}`);
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-        appendLog(server.uuid, line);
-      }
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-        appendLog(server.uuid, `[stderr] ${line}`);
-      }
-    });
-    child.on('exit', (code, signal) => {
-      appendLog(server.uuid, `Process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
-      instances.delete(server.uuid);
-      const db = readDb();
-      const target = db.servers.find((s) => s.uuid === server.uuid);
-      if (target && target.status === 'running') {
-        target.status = 'stopped';
-        writeDb(db);
-      }
-    });
+    // Optional Pterodactyl Auto-Install npm dependencies hook
+    if (startup.variables.AUTO_INSTALL === '1' && fs.existsSync(path.join(serverDir, 'package.json'))) {
+      await runHookCommand(
+        server.uuid,
+        'npm',
+        ['install', '--omit=dev', '--no-audit', '--no-fund'],
+        serverDir,
+        childEnv
+      );
+    }
+  } catch (err) {
+    instances.delete(server.uuid);
+    throw err;
   }
+
+  if (invocation.executable === 'node' && invocation.resolvedEntryFile) {
+    const entryAbs = resolveConfinedPath(serverDir, invocation.resolvedEntryFile);
+    if (!fs.existsSync(entryAbs)) {
+      instances.delete(server.uuid);
+      throw new Error(`Entry file "${invocation.resolvedEntryFile}" not found in server directory.`);
+    }
+  }
+
+  appendLog(server.uuid, `Image: ${startup.dockerImage}`);
+  appendLog(server.uuid, `container@cmnty~ ${resolvedCommand}`);
+
+  const spawnCmd = invocation.executable === 'node' ? process.execPath : 'npm';
+  const child = spawn(spawnCmd, invocation.args, {
+    cwd: serverDir,
+    env: childEnv,
+    shell: false,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  instance.child = child;
+  appendLog(server.uuid, `Started Node.js process (PID ${child.pid ?? 'unknown'}) on ${primaryAlloc.ip}:${primaryAlloc.port}`);
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+      appendLog(server.uuid, line);
+    }
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+      appendLog(server.uuid, `[stderr] ${line}`);
+    }
+  });
+  child.on('error', (err) => {
+    appendLog(server.uuid, `Process failed to start: ${err.message}`);
+    instances.delete(server.uuid);
+  });
+  child.on('exit', (code, signal) => {
+    appendLog(server.uuid, `Process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
+    instances.delete(server.uuid);
+    const db = readDb();
+    const target = db.servers.find((s) => s.uuid === server.uuid);
+    if (target && target.status === 'running') {
+      target.status = 'stopped';
+      writeDb(db);
+    }
+  });
 }
 
 export async function stopServerRuntime(uuid: string): Promise<void> {
@@ -303,7 +451,7 @@ export function getRuntimeSnapshot(uuid: string): {
 export async function bootPersistedServers(): Promise<void> {
   const db = readDb();
   for (const server of db.servers) {
-    provisionServerWorkspace(server.uuid, server.name, server.runtime);
+    provisionServerWorkspace(server.uuid, server.name, server.runtime, server.entryFile);
     if (server.status === 'running') {
       try {
         await startServerRuntime(server);

@@ -18,7 +18,6 @@ export default function ServerList({
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [name, setName] = useState('');
   const [runtime, setRuntime] = useState<'static' | 'node'>('static');
-  const [entryFile, setEntryFile] = useState('server.js');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -33,7 +32,6 @@ export default function ServerList({
         body: JSON.stringify({
           name: name.trim(),
           runtime,
-          entryFile: runtime === 'node' ? entryFile.trim() || 'server.js' : 'index.html',
         }),
       });
       setIsCreateOpen(false);
@@ -80,12 +78,12 @@ export default function ServerList({
         <div className="text-center py-14 px-4 bg-neutral-800/50 rounded border border-neutral-700/50 space-y-3">
           <p className="text-neutral-300 text-sm font-medium">No web hosting servers provisioned yet.</p>
           <p className="text-neutral-500 text-xs">
-            Create a server to allocate a live port, upload website files, and attach a custom domain.
+            Create a server to allocate a live port, upload website files, and attach a free HTTPS subdomain.
           </p>
           <button
             type="button"
             onClick={() => setIsCreateOpen(true)}
-            className="mt-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm font-medium"
+            className="mt-2 px-4 py-2 min-h-[40px] bg-blue-600 hover:bg-blue-500 text-white rounded text-sm font-medium"
           >
             Create First Server
           </button>
@@ -116,10 +114,10 @@ export default function ServerList({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-3 sm:flex sm:items-center sm:gap-6">
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5 sm:gap-6">
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-neutral-500 uppercase">Allocation</p>
-                      <p className="font-mono text-xs sm:text-sm tabular-nums bg-neutral-900 px-2 py-0.5 rounded text-neutral-200 mt-1 truncate">
+                      <p className="font-mono text-xs sm:text-sm tabular-nums bg-neutral-900 px-2 py-0.5 rounded text-neutral-200 mt-1 whitespace-nowrap">
                         {alloc ? `${alloc.ip}:${alloc.port}` : 'None'}
                       </p>
                     </div>
@@ -127,7 +125,7 @@ export default function ServerList({
                     <div>
                       <p className="text-xs font-semibold text-neutral-500 uppercase">Status</p>
                       <p
-                        className={`font-mono text-xs sm:text-sm px-2 py-0.5 rounded mt-1 inline-block ${
+                        className={`font-mono text-xs sm:text-sm px-2 py-0.5 rounded mt-1 inline-block whitespace-nowrap ${
                           srv.isRunning
                             ? 'bg-green-900/50 text-green-300'
                             : 'bg-neutral-900 text-neutral-400'
@@ -138,7 +136,7 @@ export default function ServerList({
                     </div>
 
                     <div>
-                      <p className="text-xs font-semibold text-neutral-500 uppercase">Domains</p>
+                      <p className="text-xs font-semibold text-neutral-500 uppercase">Subdomains</p>
                       <p className="font-mono text-xs sm:text-sm tabular-nums text-neutral-300 mt-1">
                         {srv.domainCount ?? 0}
                       </p>
@@ -150,7 +148,7 @@ export default function ServerList({
                   <button
                     type="button"
                     onClick={() => onSelectServer(srv.uuid)}
-                    className="w-full sm:w-auto justify-center px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm font-medium whitespace-nowrap"
+                    className="w-full sm:w-auto min-h-[40px] justify-center px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm font-medium whitespace-nowrap"
                   >
                     Manage
                   </button>
@@ -168,7 +166,7 @@ export default function ServerList({
           aria-labelledby="create-server-title"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         >
-          <div className="bg-neutral-800 border border-neutral-700 rounded-lg shadow-xl w-full max-w-lg overflow-hidden">
+          <div className="bg-neutral-800 border border-neutral-700 rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between p-4 border-b border-neutral-700">
               <h3 id="create-server-title" className="text-lg font-semibold text-neutral-200">
                 Create Web Hosting Server
@@ -216,25 +214,12 @@ export default function ServerList({
                   className="w-full bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-neutral-200 focus:outline-none focus:border-blue-500"
                 >
                   <option value="static">Static Web Hosting (HTML / CSS / JS)</option>
-                  <option value="node">Node.js Web Application (PORT injected)</option>
+                  <option value="node">Node.js Web Application (Default: index.js)</option>
                 </select>
+                <p className="text-xs text-neutral-500 mt-1.5">
+                  Perintah startup dan file utama dapat diubah kapan saja melalui menu Startup.
+                </p>
               </div>
-
-              {runtime === 'node' && (
-                <div>
-                  <label htmlFor="server-entry-input" className="block text-xs font-bold text-neutral-400 uppercase mb-2">
-                    Entry Script
-                  </label>
-                  <input
-                    id="server-entry-input"
-                    type="text"
-                    value={entryFile}
-                    onChange={(e) => setEntryFile(e.target.value)}
-                    placeholder="server.js"
-                    className="w-full bg-neutral-900 border border-neutral-600 rounded px-3 py-2 font-mono text-sm text-neutral-200 focus:outline-none focus:border-blue-500"
-                  />
-                </div>
-              )}
 
               <div className="pt-2 flex justify-end gap-2">
                 <button

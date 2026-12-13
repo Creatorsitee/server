@@ -97,8 +97,15 @@ export default function ServerConsole({
 
         <div className="bg-neutral-800/80 border border-neutral-700/60 rounded p-3.5 sm:p-4 min-w-0">
           <p className="text-xs font-semibold text-neutral-500 uppercase">Runtime</p>
-          <p className="font-mono text-xs sm:text-sm text-neutral-200 mt-1.5 truncate">
-            {detail.runtime === 'node' ? `Node.js (${detail.entryFile})` : 'Static Web Server'}
+          <p
+            title={detail.resolvedStartupCommand || detail.entryFile}
+            className="font-mono text-xs sm:text-sm text-neutral-200 mt-1.5 truncate"
+          >
+            {detail.resolvedStartupCommand
+              ? detail.resolvedStartupCommand
+              : detail.runtime === 'node'
+              ? `node ${detail.entryFile}`
+              : 'Static Web Server'}
           </p>
         </div>
 
@@ -111,12 +118,12 @@ export default function ServerConsole({
       </div>
 
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-neutral-800/80 border border-neutral-700/60 rounded p-4">
-        <div className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={isRunning || busyAction !== null}
             onClick={() => handlePower('start')}
-            className="px-3 sm:px-4 py-2 bg-green-600 hover:bg-green-500 text-white rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-40"
+            className="flex-1 sm:flex-initial min-w-[92px] min-h-[40px] px-3 sm:px-4 py-2 bg-green-600 hover:bg-green-500 text-white rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-40"
           >
             <Play className="w-4 h-4 shrink-0" />
             Start
@@ -125,7 +132,7 @@ export default function ServerConsole({
             type="button"
             disabled={busyAction !== null}
             onClick={() => handlePower('restart')}
-            className="px-3 sm:px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-40"
+            className="flex-1 sm:flex-initial min-w-[92px] min-h-[40px] px-3 sm:px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-40"
           >
             <RotateCw className="w-4 h-4 shrink-0" />
             Restart
@@ -134,7 +141,7 @@ export default function ServerConsole({
             type="button"
             disabled={!isRunning || busyAction !== null}
             onClick={() => handlePower('stop')}
-            className="px-3 sm:px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-40"
+            className="flex-1 sm:flex-initial min-w-[92px] min-h-[40px] px-3 sm:px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-40"
           >
             <Square className="w-4 h-4 shrink-0" />
             Stop
@@ -148,14 +155,14 @@ export default function ServerConsole({
                 type="button"
                 disabled={busyAction !== null}
                 onClick={handleDeleteServer}
-                className="flex-1 sm:flex-initial px-3 py-2 bg-red-600 hover:bg-red-500 text-white rounded text-xs sm:text-sm font-medium whitespace-nowrap"
+                className="flex-1 sm:flex-initial min-h-[40px] px-3 py-2 bg-red-600 hover:bg-red-500 text-white rounded text-xs sm:text-sm font-medium whitespace-nowrap"
               >
                 Confirm Delete
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmDelete(false)}
-                className="flex-1 sm:flex-initial px-3 py-2 bg-neutral-700 text-neutral-200 rounded text-xs sm:text-sm font-medium whitespace-nowrap"
+                className="flex-1 sm:flex-initial min-h-[40px] px-3 py-2 bg-neutral-700 text-neutral-200 rounded text-xs sm:text-sm font-medium whitespace-nowrap"
               >
                 Cancel
               </button>
@@ -165,7 +172,7 @@ export default function ServerConsole({
               type="button"
               onClick={() => setConfirmDelete(true)}
               aria-label={`Delete server ${detail.name}`}
-              className="flex-1 sm:flex-initial justify-center px-3 py-2 bg-neutral-900 border border-neutral-700 hover:border-red-500 text-red-400 rounded text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="flex-1 sm:flex-initial min-h-[40px] justify-center px-3 py-2 bg-neutral-900 border border-neutral-700 hover:border-red-500 text-red-400 rounded text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <Trash2 className="w-4 h-4 shrink-0" />
               Delete Server
@@ -182,12 +189,12 @@ export default function ServerConsole({
           <button
             type="button"
             onClick={fetchDetail}
-            className="text-xs text-neutral-400 hover:text-neutral-200 whitespace-nowrap"
+            className="text-xs text-neutral-400 hover:text-neutral-200 whitespace-nowrap py-1 px-2"
           >
             Refresh
           </button>
         </div>
-        <pre className="p-4 font-mono text-xs text-neutral-300 h-72 overflow-y-auto overflow-x-auto whitespace-pre-wrap break-words">
+        <pre className="p-4 font-mono text-xs text-neutral-300 h-64 sm:h-80 overflow-y-auto overflow-x-auto whitespace-pre-wrap break-words">
           {detail.logs && detail.logs.length > 0
             ? detail.logs.join('\n')
             : isRunning

@@ -1,5 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { apiRequest, type DomainItem, type ServerAllocation } from '../api/client';
+import {
+  apiRequest,
+  type DomainItem,
+  type DomainsListResponse,
+  type ServerAllocation,
+} from '../api/client';
 
 interface DomainManagerProps {
   uuid: string;
@@ -25,26 +30,35 @@ const XIcon = () => (
 
 export default function DomainManager({ uuid, allocations }: DomainManagerProps) {
   const [domains, setDomains] = useState<DomainItem[]>([]);
+  const [rootDomains, setRootDomains] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [domain, setDomain] = useState('');
+  const [subdomain, setSubdomain] = useState('');
+  const [selectedRoot, setSelectedRoot] = useState('');
   const [selectedAllocation, setSelectedAllocation] = useState(
     allocations[0] ? `${allocations[0].ip}:${allocations[0].port}` : ''
   );
   const [submitting, setSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
   const fetchData = () => {
     setLoading(true);
-    apiRequest<{ domains: DomainItem[] }>(`/api/client/extensions/webdomains/servers/${uuid}`)
+    apiRequest<DomainsListResponse>(`/api/client/extensions/webdomains/servers/${uuid}`)
       .then((res) => {
+        const roots = res.rootDomains || [];
         setDomains(res.domains || []);
-        setError(null);
+        setRootDomains(roots);
+        setSelectedRoot((prev) => (prev && roots.includes(prev) ? prev : roots[0] || ''));
       })
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load domains.'))
+      .catch((err) =>
+        setNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Failed to load subdomains.',
+        })
+      )
       .finally(() => setLoading(false));
   };
 
@@ -60,29 +74,38 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!domain || !selectedAllocation) return;
+    const cleanSub = subdomain.toLowerCase().trim().replace(/^\.+|\.+$/g, '');
+    if (!cleanSub || !selectedRoot || !selectedAllocation) return;
     setSubmitting(true);
     setModalError(null);
-    apiRequest<{ message: string }>(`/api/client/extensions/webdomains/servers/${uuid}`, {
-      method: 'POST',
-      body: JSON.stringify({
-        domain: domain.toLowerCase().trim(),
-        allocation: selectedAllocation,
-      }),
-    })
-      .then(() => {
+    apiRequest<{ message: string; domain?: DomainItem }>(
+      `/api/client/extensions/webdomains/servers/${uuid}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          subdomain: cleanSub,
+          rootDomain: selectedRoot,
+          allocation: selectedAllocation,
+        }),
+      }
+    )
+      .then((res) => {
         setIsModalOpen(false);
-        setDomain('');
+        setSubdomain('');
         setModalError(null);
+        setNotice({
+          type: 'success',
+          text: res.message || 'Subdomain created.',
+        });
         fetchData();
       })
-      .catch((err) => setModalError(err instanceof Error ? err.message : 'Failed to create domain.'))
+      .catch((err) => setModalError(err instanceof Error ? err.message : 'Failed to create subdomain.'))
       .finally(() => setSubmitting(false));
   };
 
   const handleDelete = (id: number) => {
     setDeletingId(id);
-    setError(null);
+    setNotice(null);
     apiRequest(`/api/client/extensions/webdomains/servers/${uuid}/${id}`, {
       method: 'DELETE',
     })
@@ -90,47 +113,68 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
         setConfirmDeleteId(null);
         fetchData();
       })
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to delete domain.'))
+      .catch((err) =>
+        setNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Failed to delete subdomain.',
+        })
+      )
       .finally(() => setDeletingId(null));
   };
 
   if (loading) {
     return (
       <div className="py-12 flex items-center justify-center text-sm text-neutral-400">
-        Loading domains...
+        Loading subdomains...
       </div>
     );
   }
+
+  const previewCleanSub = subdomain.toLowerCase().trim().replace(/^\.+|\.+$/g, '');
 
   return (
     <div>
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
         <p className="text-sm text-neutral-400">
-          Attach a custom domain to your web app. Routed via Cloudflare Tunnel to the selected allocation port.
+          Buat subdomain HTTPS gratis untuk aplikasi web kamu.
         </p>
         <button
           type="button"
+          disabled={rootDomains.length === 0}
           onClick={() => {
-            setError(null);
+            setNotice(null);
             setModalError(null);
             setIsModalOpen(true);
           }}
-          className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition whitespace-nowrap shrink-0"
+          className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          Add domain
+          Add subdomain
         </button>
       </div>
 
-      {error && (
-        <div role="alert" className="mb-4 p-3 bg-red-900/50 border border-red-500 text-red-200 rounded text-sm">
-          {error}
+      {rootDomains.length === 0 && (
+        <div className="mb-4 p-3 bg-yellow-900/30 border border-yellow-700/70 text-yellow-200 rounded text-sm">
+          Admin belum menambahkan domain root untuk subdomain gratis. Hubungi administrator panel.
+        </div>
+      )}
+
+      {notice && (
+        <div
+          role="alert"
+          className={`mb-4 p-3 rounded text-sm border ${
+            notice.type === 'success'
+              ? 'bg-green-900/40 border-green-600 text-green-200'
+              : 'bg-red-900/50 border-red-500 text-red-200'
+          }`}
+        >
+          {notice.text}
         </div>
       )}
 
       <div className="space-y-3">
         {domains.length === 0 ? (
           <div className="text-center py-10 bg-neutral-800/50 rounded border border-neutral-700/50">
-            <p className="text-neutral-400 text-sm">No domains attached yet.</p>
+            <p className="text-neutral-400 text-sm">Belum ada subdomain yang terpasang.</p>
           </div>
         ) : (
           domains.map((item) => (
@@ -138,11 +182,11 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
               key={item.id}
               className="flex flex-col md:flex-row md:items-center justify-between bg-neutral-800/80 p-4 rounded shadow-sm border border-neutral-700/50 gap-4"
             >
-              <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-6 min-w-0">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-6 min-w-0 flex-1">
                 <div className="flex items-center gap-3 text-neutral-500 min-w-0">
                   <GlobeIcon />
                   <div className="min-w-0">
-                    <p className="text-xs font-semibold text-neutral-500 uppercase">Domain</p>
+                    <p className="text-xs font-semibold text-neutral-500 uppercase">Subdomain</p>
                     <a
                       href={`https://${item.domain}`}
                       target="_blank"
@@ -153,17 +197,17 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
                     </a>
                   </div>
                 </div>
-                <div className="flex items-center gap-6">
+                <div className="flex flex-wrap items-center gap-4 sm:gap-6">
                   <div>
                     <p className="text-xs font-semibold text-neutral-500 uppercase">Allocation</p>
-                    <p className="font-mono text-sm tabular-nums bg-neutral-900 px-2 py-0.5 rounded text-neutral-200 mt-1">
+                    <p className="font-mono text-sm tabular-nums bg-neutral-900 px-2 py-0.5 rounded text-neutral-200 mt-1 whitespace-nowrap">
                       {item.allocation}
                     </p>
                   </div>
                   <div>
                     <p className="text-xs font-semibold text-neutral-500 uppercase">Status</p>
                     <p
-                      className={`font-mono text-sm px-2 py-0.5 rounded mt-1 inline-block ${
+                      className={`font-mono text-sm px-2 py-0.5 rounded mt-1 inline-block whitespace-nowrap ${
                         item.status === 'active'
                           ? 'bg-green-900/50 text-green-300'
                           : 'bg-yellow-900/50 text-yellow-300'
@@ -176,19 +220,19 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
               </div>
 
               {confirmDeleteId === item.id ? (
-                <div className="flex items-center gap-2 self-start sm:self-auto">
+                <div className="flex items-center gap-2 w-full md:w-auto">
                   <button
                     type="button"
                     disabled={deletingId === item.id}
                     onClick={() => handleDelete(item.id)}
-                    className="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-sm font-medium transition disabled:opacity-50"
+                    className="flex-1 md:flex-initial min-h-[38px] px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-sm font-medium transition disabled:opacity-50 whitespace-nowrap"
                   >
                     {deletingId === item.id ? 'Deleting...' : 'Confirm delete'}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteId(null)}
-                    className="px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-sm font-medium transition"
+                    className="flex-1 md:flex-initial min-h-[38px] px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-sm font-medium transition whitespace-nowrap"
                   >
                     Cancel
                   </button>
@@ -197,8 +241,8 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
                 <button
                   type="button"
                   onClick={() => setConfirmDeleteId(item.id)}
-                  aria-label={`Delete domain ${item.domain}`}
-                  className="px-4 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-sm font-medium transition self-start sm:self-auto"
+                  aria-label={`Delete subdomain ${item.domain}`}
+                  className="w-full md:w-auto min-h-[38px] px-4 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-sm font-medium transition whitespace-nowrap"
                 >
                   Delete
                 </button>
@@ -212,17 +256,17 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
         <div
           role="dialog"
           aria-modal="true"
-          aria-labelledby="add-domain-title"
+          aria-labelledby="add-subdomain-title"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         >
-          <div className="bg-neutral-800 border border-neutral-700 rounded-lg shadow-xl w-full max-w-lg overflow-hidden">
+          <div className="bg-neutral-800 border border-neutral-700 rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between p-4 border-b border-neutral-700">
-              <h3 id="add-domain-title" className="text-lg font-semibold text-neutral-200">
-                Add custom domain
+              <h3 id="add-subdomain-title" className="text-lg font-semibold text-neutral-200">
+                Add free subdomain
               </h3>
               <button
                 type="button"
-                aria-label="Close add domain modal"
+                aria-label="Close add subdomain modal"
                 onClick={() => setIsModalOpen(false)}
                 className="text-neutral-400 hover:text-white transition"
               >
@@ -236,21 +280,39 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
                 </div>
               )}
               <div>
-                <label htmlFor="domain-hostname-input" className="block text-xs font-bold text-neutral-400 uppercase mb-2">
-                  Domain
+                <label htmlFor="subdomain-name-input" className="block text-xs font-bold text-neutral-400 uppercase mb-2">
+                  Subdomain
                 </label>
-                <input
-                  id="domain-hostname-input"
-                  type="text"
-                  placeholder="e.g. app.domainkamu.com"
-                  value={domain}
-                  onChange={(e) => setDomain(e.target.value)}
-                  className="w-full bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-neutral-200 focus:outline-none focus:border-blue-500"
-                  required
-                />
-                <p className="text-xs text-neutral-500 mt-1">
-                  Domain harus sudah menggunakan Cloudflare sebagai nameserver.
-                </p>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="subdomain-name-input"
+                    type="text"
+                    placeholder="myapp"
+                    value={subdomain}
+                    onChange={(e) => setSubdomain(e.target.value)}
+                    className="flex-1 min-w-0 min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-neutral-200 focus:outline-none focus:border-blue-500 font-mono text-sm"
+                    required
+                  />
+                  <select
+                    id="root-domain-select"
+                    aria-label="Domain root"
+                    value={selectedRoot}
+                    onChange={(e) => setSelectedRoot(e.target.value)}
+                    className="min-w-0 max-w-full min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-neutral-200 focus:outline-none focus:border-blue-500 font-mono text-sm"
+                    required
+                  >
+                    {rootDomains.map((root) => (
+                      <option key={root} value={root}>
+                        .{root}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {previewCleanSub && selectedRoot && (
+                  <p className="text-xs text-neutral-400 mt-1.5">
+                    URL aktif: <span className="font-mono text-blue-300">https://{previewCleanSub}.{selectedRoot}</span>
+                  </p>
+                )}
               </div>
               <div>
                 <label htmlFor="domain-allocation-select" className="block text-xs font-bold text-neutral-400 uppercase mb-2">
@@ -279,7 +341,7 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
                   disabled={submitting}
                   className="px-6 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium transition disabled:opacity-50"
                 >
-                  {submitting ? 'Creating...' : 'Add Domain'}
+                  {submitting ? 'Creating...' : 'Create Subdomain'}
                 </button>
               </div>
             </form>

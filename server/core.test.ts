@@ -26,7 +26,23 @@ import {
   moveServerEntries,
   unarchiveServerEntry,
 } from './files.ts';
-import { ensurePanelSecrets } from './store.ts';
+import { ensurePanelSecrets, type PanelDatabase } from './store.ts';
+import {
+  extractClientContext,
+  hasIpRegisteredAccount,
+  isGeoAccessAllowed,
+  isPrivateOrLoopbackIp,
+  normalizeIp,
+  recordIpRegistration,
+  resolveIpCountry,
+} from './security.ts';
+import {
+  getDefaultStartupConfig,
+  isValidEnvKey,
+  parseSafeStartupInvocation,
+  resolveStartupCommand,
+  validateGitAddress,
+} from './startup.ts';
 import { detectLanguageId } from '../src/utils/languageDetect.ts';
 import { resolveCanonicalUrl, resolvePageSeo } from '../src/utils/seo.ts';
 import AdmZip from 'adm-zip';
@@ -195,3 +211,131 @@ test('archive, unarchive (zip & tar.gz), copy, move, chmod, and zip-slip protect
     fs.rmSync(srvDir, { recursive: true, force: true });
   }
 });
+
+test('free subdomain construction validates labels and root domain matching', () => {
+  const allowedRoots = ['cmntydev.cv', 'cmnty.web.id'];
+  const buildSubdomain = (sub: string, root: string) => {
+    const cleanSub = sub.trim().toLowerCase().replace(/\.+$/, '');
+    const cleanRoot = root.trim().toLowerCase().replace(/\.+$/, '');
+    if (!allowedRoots.includes(cleanRoot)) return null;
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(cleanSub)) return null;
+    return validateDomainHostname(`${cleanSub}.${cleanRoot}`);
+  };
+
+  assert.equal(buildSubdomain('MyApp', 'cmntydev.cv'), 'myapp.cmntydev.cv');
+  assert.equal(buildSubdomain('blog-1', 'cmnty.web.id'), 'blog-1.cmnty.web.id');
+  assert.equal(buildSubdomain('bad.nested', 'cmntydev.cv'), null);
+  assert.equal(buildSubdomain('-invalid', 'cmntydev.cv'), null);
+  assert.equal(buildSubdomain('app', 'not-allowed.com'), null);
+});
+
+test('GeoIP access control allows only Indonesia (ID), Malaysia (MY), and local internal calls', async () => {
+  assert.equal(normalizeIp('::ffff:114.10.20.30'), '114.10.20.30');
+  assert.equal(normalizeIp('127.0.0.1:4567'), '127.0.0.1');
+  assert.equal(isPrivateOrLoopbackIp('127.0.0.1'), true);
+  assert.equal(isPrivateOrLoopbackIp('114.10.20.30'), false);
+
+  assert.equal(isGeoAccessAllowed('ID', false), true);
+  assert.equal(isGeoAccessAllowed('MY', false), true);
+  assert.equal(isGeoAccessAllowed('SG', false), false);
+  assert.equal(isGeoAccessAllowed('US', false), false);
+  assert.equal(isGeoAccessAllowed('XX', false), false);
+  assert.equal(isGeoAccessAllowed(null, false), false);
+  assert.equal(isGeoAccessAllowed('LOCAL', true), true);
+
+  assert.equal(await resolveIpCountry('114.10.20.30', 'ID'), 'ID');
+  assert.equal(await resolveIpCountry('175.136.0.1', 'MY'), 'MY');
+  assert.equal(await resolveIpCountry('8.8.8.8', 'US'), 'US');
+});
+
+test('extractClientContext trusts Cloudflare headers from local proxy and blocks direct spoofing', () => {
+  const viaCloudflare = extractClientContext({
+    socket: { remoteAddress: '::ffff:127.0.0.1' },
+    headers: {
+      'cf-connecting-ip': '114.122.10.5',
+      'cf-ipcountry': 'ID',
+      'cf-ray': 'abc123-CGK',
+    },
+  } as unknown as Parameters<typeof extractClientContext>[0]);
+  assert.deepEqual(viaCloudflare, { ip: '114.122.10.5', cfCountry: 'ID', isLocalInternal: false });
+
+  const spoofedDirect = extractClientContext({
+    socket: { remoteAddress: '8.8.8.8' },
+    headers: {
+      'cf-connecting-ip': '114.122.10.5',
+      'cf-ipcountry': 'ID',
+      'cf-ray': 'fake-ray',
+      'x-forwarded-for': '114.122.10.5',
+    },
+  } as unknown as Parameters<typeof extractClientContext>[0]);
+  assert.deepEqual(spoofedDirect, { ip: '8.8.8.8', cfCountry: null, isLocalInternal: false });
+});
+
+test('1-account-per-IP registration check blocks duplicate registrations from the same IP', () => {
+  const db: PanelDatabase = {
+    users: [
+      {
+        id: 'admin-1',
+        email: 'admin@cmnty.web.id',
+        passwordHash: 'hash',
+        rootAdmin: true,
+        registeredIp: '114.122.10.5',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    servers: [],
+    domains: [],
+    cf_config: {},
+    registration_ips: [],
+  };
+
+  // Admin setup does not consume the client registration slot
+  assert.equal(hasIpRegisteredAccount(db, '114.122.10.5'), false);
+
+  recordIpRegistration(db, '114.122.10.5');
+  assert.equal(hasIpRegisteredAccount(db, '114.122.10.5'), true);
+  assert.equal(hasIpRegisteredAccount(db, '::ffff:114.122.10.5'), true);
+  assert.equal(hasIpRegisteredAccount(db, '175.136.10.2'), false);
+});
+
+test('startup configuration defaults Node.js to index.js, interpolates variables, and blocks unsafe commands', () => {
+  const nodeDefaults = getDefaultStartupConfig('node');
+  assert.equal(nodeDefaults.variables.MAIN_FILE, 'index.js');
+  assert.equal(
+    resolveStartupCommand(nodeDefaults.startupCommand, nodeDefaults.variables),
+    'node index.js'
+  );
+
+  const customResolved = resolveStartupCommand(nodeDefaults.startupCommand, {
+    ...nodeDefaults.variables,
+    MAIN_FILE: 'dist/bot.js',
+    NODE_ARGS: '--max-old-space-size=512',
+  });
+  assert.equal(customResolved, 'node --max-old-space-size=512 dist/bot.js');
+
+  const serverDir = '/tmp/cmnty-test-srv';
+  const parsedNode = parseSafeStartupInvocation('node index.js', 'node', serverDir);
+  assert.equal(parsedNode.executable, 'node');
+  assert.equal(parsedNode.resolvedEntryFile, 'index.js');
+
+  const parsedNpm = parseSafeStartupInvocation('npm run dev', 'node', serverDir);
+  assert.equal(parsedNpm.executable, 'npm');
+  assert.deepEqual(parsedNpm.args, ['run', 'dev']);
+
+  assert.throws(() => parseSafeStartupInvocation('node index.js; rm -rf /', 'node', serverDir));
+  assert.throws(() => parseSafeStartupInvocation('bash -c "whoami"', 'node', serverDir));
+  assert.throws(() => parseSafeStartupInvocation('node -e "console.log(1)"', 'node', serverDir));
+  assert.throws(() => parseSafeStartupInvocation('node ../../etc/passwd', 'node', serverDir));
+
+  assert.equal(isValidEnvKey('DISCORD_TOKEN'), true);
+  assert.equal(isValidEnvKey('PORT'), false);
+  assert.equal(isValidEnvKey('LD_PRELOAD'), false);
+  assert.equal(isValidEnvKey('BAD-KEY'), false);
+
+  assert.equal(validateGitAddress('https://github.com/user/repo.git'), 'https://github.com/user/repo.git');
+  assert.equal(validateGitAddress('https://127.0.0.1/repo.git'), null);
+  assert.equal(validateGitAddress('http://github.com/user/repo.git'), null);
+});
+
+
+

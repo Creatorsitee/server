@@ -1,4 +1,4 @@
-# cmnty – VPS Web Hosting & Cloudflare Tunnel Panel
+# cmnty – Web Hosting & Cloudflare Tunnel
 
 Panel kontrol web hosting VPS otomatis dengan File Explorer (editor CodeMirror, upload, extract `.zip`/`.tar.gz`) dan routing domain HTTPS real-time melalui Cloudflare Tunnel.
 
@@ -124,17 +124,19 @@ systemctl restart cmnty
    - **Tunnel CNAME Target**: isi `<TUNNEL-ID>.cfargotunnel.com` (lihat di DNS record CNAME yang dibuat oleh route tunnel).
    - **Cloudflare Tunnel Token (Opsional)**: tempel Tunnel Token (`eyJ...`) dari Cloudflare Zero Trust → Tunnels jika memakai tunnel berbasis web dashboard.
 4. Klik **Save**.
+5. Pada kartu **Root Domains** di halaman **Admin**, masukkan domain root yang sudah ada di akun Cloudflare kamu (misal `cmntydev.cv` atau `cmnty.web.id`) lalu klik **Add Root**. Panel akan memverifikasi bahwa domain tersebut aktif di Cloudflare kamu dan menjadikannya pilihan subdomain gratis untuk semua user.
 
 ---
 
-## 5. Alur User (Register, Upload/Extract Zip, & Custom Domain HTTPS)
+## 5. Alur User (Register, Upload/Extract Zip, & Subdomain Gratis HTTPS)
 
 1. User buka `https://hosting.domainkamu.com` → klik **Need a client account? Register** untuk daftar atau **Sign In** untuk masuk.
 2. Klik **Create Server** → pilih **Static Web Hosting** atau **Node.js Web Application** (port unik `127.0.0.1:10001+` otomatis dibuat dan langsung berjalan).
 3. Buka tab **Files** (File Explorer):
    - Upload file HTML/JS/CSS atau `.zip` / `.tar.gz`, klik menu **••• → Unarchive** untuk ekstrak otomatis.
    - Klik file apa saja untuk mengedit langsung dengan CodeMirror (auto syntax highlighting + line numbers + `Ctrl+S`), atau gunakan **Create Directory**, **Rename**, **Move**, **Copy**, **Permissions (chmod)**, **Archive**, dan **Mass Actions**.
-4. Buka tab **Domains** (Custom Domain) → **Add domain** → masukkan domain/subdomain (misal `app.domainkamu.com`) → pilih alokasi port server. Panel otomatis membuat DNS CNAME proxied di Cloudflare, memperbarui ingress Cloudflare Tunnel via API (atau `/etc/cloudflared/config.yml`), dan website langsung online lewat `https://app.domainkamu.com`.
+4. Buka tab **Subdomains** → klik **Add subdomain** → ketik prefix subdomain (misal `app`) lalu pilih root domain (misal `.cmntydev.cv`) dan alokasi port server → **Create Subdomain**:
+   - DNS CNAME proxied dan route Cloudflare Tunnel langsung dibuat otomatis, sehingga `https://app.cmntydev.cv` langsung aktif HTTPS tanpa perlu setup manual atau kartu kredit.
 
 ---
 

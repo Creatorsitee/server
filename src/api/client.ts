@@ -11,12 +11,36 @@ export interface ServerAllocation {
   isDefault: boolean;
 }
 
+export interface ServerStartupConfig {
+  startupCommand: string;
+  dockerImage: string;
+  variables: Record<string, string>;
+  customEnv?: Record<string, string>;
+}
+
+export interface DockerImageOption {
+  id: string;
+  label: string;
+  runtime: 'node' | 'static';
+  spaMode?: boolean;
+  defaultCommand: string;
+}
+
+export interface ServerStartupResponse {
+  runtime: 'static' | 'node';
+  startup: ServerStartupConfig;
+  resolvedCommand: string;
+  dockerImages: DockerImageOption[];
+}
+
 export interface VpsServer {
   uuid: string;
   name: string;
   ownerId: string;
   runtime: 'static' | 'node';
   entryFile: string;
+  startup?: ServerStartupConfig;
+  resolvedStartupCommand?: string;
   allocations: ServerAllocation[];
   status: 'running' | 'stopped';
   createdAt: string;
@@ -32,9 +56,15 @@ export interface DomainItem {
   id: number;
   server_uuid: string;
   domain: string;
+  root_domain?: string;
   allocation: string;
   status: string;
   tunnel_mode?: string;
+}
+
+export interface DomainsListResponse {
+  domains: DomainItem[];
+  rootDomains: string[];
 }
 
 export interface FileEntry {
@@ -51,10 +81,31 @@ export interface FileEntry {
 export interface AdminConfigResponse {
   cf_email: string;
   tunnel_cname: string;
+  root_domains?: string[];
   has_api_key?: boolean;
   has_tunnel_token?: boolean;
   account_id?: string;
   tunnel_id?: string;
+}
+
+export interface AuthStatusResponse {
+  initialized: boolean;
+  envPasscodeConfigured: boolean;
+  canRegister?: boolean;
+  clientCountry?: string | null;
+  user: PanelUser | null;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
 }
 
 let inMemoryToken: string | null = null;
@@ -72,6 +123,7 @@ export async function apiRequest<T>(
   options: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'cmnty-panel');
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
@@ -81,15 +133,29 @@ export async function apiRequest<T>(
 
   const res = await fetch(url, {
     ...options,
+    credentials: 'include',
     headers,
   });
 
-  const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json') ? await res.json() : null;
+  const rawText = await res.text();
+  let data: Record<string, unknown> | null = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      data = null;
+    }
+  }
 
   if (!res.ok) {
-    const message = (data && (data.error || data.message)) || `Request failed (${res.status})`;
-    throw new Error(message);
+    const errMsg =
+      data && typeof data.error === 'string'
+        ? data.error
+        : data && typeof data.message === 'string'
+        ? data.message
+        : `Request failed (${res.status})`;
+    const errCode = data && typeof data.code === 'string' ? data.code : undefined;
+    throw new ApiError(errMsg, res.status, errCode);
   }
   return data as T;
 }

@@ -2,7 +2,7 @@ export interface SeoContext {
   authenticated: boolean;
   topView: 'servers' | 'admin';
   serverName?: string;
-  serverTab?: 'console' | 'files' | 'domains';
+  serverTab?: 'console' | 'files' | 'startup' | 'domains';
 }
 
 export interface PageSeoMeta {
@@ -16,7 +16,7 @@ const DEFAULT_DESCRIPTION =
 export function resolvePageSeo(ctx: SeoContext): PageSeoMeta {
   if (!ctx.authenticated) {
     return {
-      title: 'cmnty – VPS Web Hosting & Cloudflare Tunnel Panel',
+      title: 'cmnty – Web Hosting & Cloudflare Tunnel',
       description: DEFAULT_DESCRIPTION,
     };
   }
@@ -30,8 +30,10 @@ export function resolvePageSeo(ctx: SeoContext): PageSeoMeta {
     const tabLabel =
       ctx.serverTab === 'files'
         ? 'Files'
+        : ctx.serverTab === 'startup'
+        ? 'Startup'
         : ctx.serverTab === 'domains'
-        ? 'Domains'
+        ? 'Subdomains'
         : 'Console';
     return {
       title: `${ctx.serverName} · ${tabLabel} – cmnty`,

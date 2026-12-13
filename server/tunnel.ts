@@ -1,6 +1,5 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   appendIngressRuleToYaml,
@@ -9,10 +8,8 @@ import {
   removeIngressRuleFromYaml,
 } from './core.ts';
 import {
-  BIN_DIR,
   getEncryptionSecret,
   getLegacyEncryptionSecret,
-  readDb,
   type CloudflareConfigRecord,
   type DomainRecord,
 } from './store.ts';
@@ -23,28 +20,6 @@ const LOCAL_CLOUDFLARED_CONFIG = '/etc/cloudflared/config.yml';
 interface CloudflareAuth {
   headers: Record<string, string>;
   email: string;
-}
-
-interface TunnelDaemonState {
-  process: ChildProcess | null;
-  startedAt: number | null;
-  logs: string[];
-  status: 'disconnected' | 'connecting' | 'connected' | 'error';
-}
-
-const daemonState: TunnelDaemonState = {
-  process: null,
-  startedAt: null,
-  logs: [],
-  status: 'disconnected',
-};
-
-function appendTunnelLog(line: string): void {
-  const ts = new Date().toISOString().slice(11, 19);
-  daemonState.logs.push(`[${ts}] ${line}`);
-  if (daemonState.logs.length > 120) {
-    daemonState.logs.splice(0, daemonState.logs.length - 120);
-  }
 }
 
 export function decodeTunnelTokenPayload(token: string): { accountId?: string; tunnelId?: string } {
@@ -127,12 +102,59 @@ export async function createCloudflareCname(
       proxied: true,
     }),
   });
-  const data = (await res.json()) as { success?: boolean; result?: { id: string }; errors?: Array<{ message: string }> };
-  if (!res.ok || !data.success || !data.result?.id) {
-    const msg = data.errors?.[0]?.message || 'Cloudflare API error';
-    throw new Error(`Cloudflare: ${msg}`);
+  const data = (await res.json()) as {
+    success?: boolean;
+    result?: { id: string };
+    errors?: Array<{ code?: number; message: string }>;
+  };
+  if (res.ok && data.success && data.result?.id) {
+    return data.result.id;
   }
-  return data.result.id;
+
+  const firstErr = data.errors?.[0];
+  const msg = firstErr?.message || 'Cloudflare API error';
+  const isConflict = firstErr?.code === 81053 || /already exists/i.test(msg);
+
+  if (isConflict) {
+    const existingRes = await fetch(
+      `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(domain)}`,
+      { headers: auth.headers }
+    );
+    if (existingRes.ok) {
+      const existingData = (await existingRes.json()) as {
+        success?: boolean;
+        result?: Array<{ id: string; type: string; content: string; proxied?: boolean }>;
+      };
+      const records = existingData.result || [];
+      const matchingCname = records.find(
+        (r) =>
+          r.type === 'CNAME' &&
+          r.content.toLowerCase().replace(/\.$/, '') === cnameTarget.toLowerCase().replace(/\.$/, '')
+      );
+      if (matchingCname) {
+        if (!matchingCname.proxied) {
+          await fetch(
+            `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(matchingCname.id)}`,
+            {
+              method: 'PATCH',
+              headers: auth.headers,
+              body: JSON.stringify({ proxied: true }),
+            }
+          ).catch(() => {});
+        }
+        return matchingCname.id;
+      }
+
+      const conflictTypes = records.map((r) => r.type).filter((t) => ['A', 'AAAA', 'CNAME'].includes(t));
+      if (conflictTypes.length > 0) {
+        throw new Error(
+          `DNS record (${conflictTypes.join('/')}) untuk ${domain} sudah ada di Cloudflare. Hapus record lama tersebut di dashboard DNS Cloudflare lalu coba lagi.`
+        );
+      }
+    }
+  }
+
+  throw new Error(`Cloudflare: ${msg}`);
 }
 
 export async function deleteCloudflareRecord(zoneId: string, recordId: string, auth: CloudflareAuth): Promise<void> {
@@ -146,9 +168,31 @@ export async function deleteCloudflareRecord(zoneId: string, recordId: string, a
   );
 }
 
+export async function isHostnameInRemoteTunnel(
+  hostname: string,
+  cf: CloudflareConfigRecord,
+  auth: CloudflareAuth
+): Promise<boolean> {
+  const target = await resolveAccountAndTunnelIds(cf, auth);
+  if (!target) return false;
+  try {
+    const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(target.accountId)}/cfd_tunnel/${encodeURIComponent(target.tunnelId)}/configurations`;
+    const res = await fetch(url, { headers: auth.headers });
+    if (!res.ok) return false;
+    const data = (await res.json()) as {
+      success?: boolean;
+      result?: { config?: { ingress?: RemoteIngressRule[] } };
+    };
+    const ingress = data.result?.config?.ingress || [];
+    const clean = hostname.toLowerCase();
+    return ingress.some((rule) => rule.hostname && rule.hostname.toLowerCase() === clean);
+  } catch {
+    return false;
+  }
+}
+
 export async function resolveCloudflaredBinary(): Promise<string | null> {
-  const localBin = path.join(BIN_DIR, 'cloudflared');
-  const candidates = ['/usr/local/bin/cloudflared', '/usr/bin/cloudflared', localBin];
+  const candidates = ['/usr/local/bin/cloudflared', '/usr/bin/cloudflared'];
   for (const bin of candidates) {
     if (fs.existsSync(bin)) {
       return bin;
@@ -161,88 +205,6 @@ export async function resolveCloudflaredBinary(): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-export async function installCloudflaredBinary(): Promise<{ binaryPath: string; version: string }> {
-  const existing = await resolveCloudflaredBinary();
-  if (existing) {
-    const { stdout } = await execFileAsync(existing, ['--version']);
-    return { binaryPath: existing, version: stdout.trim() };
-  }
-
-  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
-  const url = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}`;
-  const target = path.join(BIN_DIR, 'cloudflared');
-  fs.mkdirSync(BIN_DIR, { recursive: true });
-
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(`Failed to download cloudflared (${resp.status} ${resp.statusText}).`);
-  }
-  const buf = Buffer.from(await resp.arrayBuffer());
-  fs.writeFileSync(target, buf, { mode: 0o755 });
-  fs.chmodSync(target, 0o755);
-
-  const { stdout } = await execFileAsync(target, ['--version']);
-  return { binaryPath: target, version: stdout.trim() };
-}
-
-export async function startManagedTunnelDaemon(token: string): Promise<void> {
-  const bin = await resolveCloudflaredBinary();
-  if (!bin) {
-    throw new Error('cloudflared binary is not installed yet.');
-  }
-  await stopManagedTunnelDaemon();
-
-  daemonState.status = 'connecting';
-  daemonState.startedAt = Date.now();
-  appendTunnelLog(`Starting cloudflared daemon using ${bin}...`);
-
-  const child = spawn(bin, ['tunnel', '--no-autoupdate', 'run', '--token', token.trim()], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  daemonState.process = child;
-
-  const handleOutput = (chunk: Buffer) => {
-    for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-      appendTunnelLog(line);
-      if (line.includes('Registered tunnel connection') || line.includes('Connection registered')) {
-        daemonState.status = 'connected';
-      }
-    }
-  };
-
-  child.stdout?.on('data', handleOutput);
-  child.stderr?.on('data', handleOutput);
-  child.on('exit', (code, signal) => {
-    appendTunnelLog(`cloudflared exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
-    daemonState.process = null;
-    if (daemonState.status !== 'disconnected') {
-      daemonState.status = code === 0 ? 'disconnected' : 'error';
-    }
-  });
-}
-
-export async function stopManagedTunnelDaemon(): Promise<void> {
-  const proc = daemonState.process;
-  daemonState.status = 'disconnected';
-  if (!proc) return;
-  daemonState.process = null;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-      resolve();
-    }, 1500);
-    proc.once('exit', () => {
-      clearTimeout(timer);
-      resolve();
-    });
-    proc.kill('SIGTERM');
-  });
 }
 
 interface RemoteIngressRule {
@@ -455,48 +417,4 @@ export async function syncTunnelIngressRemove(
     }
   }
   await syncLocalConfigRemove(hostname);
-}
-
-export async function getTunnelDiagnostics(): Promise<{
-  cloudflaredInstalled: boolean;
-  cloudflaredPath: string | null;
-  cloudflaredVersion: string | null;
-  localConfigExists: boolean;
-  daemonStatus: TunnelDaemonState['status'];
-  daemonLogs: string[];
-}> {
-  const bin = await resolveCloudflaredBinary();
-  let version: string | null = null;
-  if (bin) {
-    try {
-      const { stdout } = await execFileAsync(bin, ['--version']);
-      version = stdout.trim();
-    } catch {
-      version = null;
-    }
-  }
-
-  return {
-    cloudflaredInstalled: Boolean(bin),
-    cloudflaredPath: bin,
-    cloudflaredVersion: version,
-    localConfigExists: fs.existsSync(LOCAL_CLOUDFLARED_CONFIG),
-    daemonStatus: daemonState.status,
-    daemonLogs: [...daemonState.logs],
-  };
-}
-
-export async function bootPersistedTunnel(): Promise<void> {
-  const db = readDb();
-  const cf = db.cf_config;
-  if (!cf.encrypted_tunnel_token) return;
-  try {
-    const token = decryptSecret(cf.encrypted_tunnel_token, getEncryptionSecret());
-    const bin = await resolveCloudflaredBinary();
-    if (bin && token) {
-      await startManagedTunnelDaemon(token);
-    }
-  } catch (err) {
-    appendTunnelLog(`Auto-start tunnel skipped: ${err instanceof Error ? err.message : 'error'}`);
-  }
 }

@@ -271,6 +271,7 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
       const res = await fetch(
         `/api/servers/${uuid}/files/download?path=${encodeURIComponent(entry.path)}`,
         {
+          credentials: 'include',
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         }
       );
@@ -415,11 +416,38 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
   if (editorState !== null) {
     return (
       <div className="space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-neutral-800 border border-neutral-700 rounded p-3.5">
-          <div className="flex items-center gap-2 min-w-0 flex-1 flex-wrap">
-            <span className="font-mono text-xs sm:text-sm text-neutral-400 shrink-0">
-              /home/container{currentPath ? `/${currentPath}` : ''}/
-            </span>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-neutral-800 border border-neutral-700 rounded p-3.5">
+          <nav aria-label="Editor file path" className="flex items-center gap-1 min-w-0 flex-1 flex-wrap font-mono text-xs sm:text-sm">
+            <span className="text-neutral-500">/ home /</span>
+            <button
+              type="button"
+              onClick={() => {
+                setEditorState(null);
+                loadDirectory('');
+              }}
+              className="px-1 rounded text-neutral-300 hover:text-white hover:underline underline-offset-2 transition-colors"
+            >
+              container
+            </button>
+            {pathSegments.map((seg, idx) => {
+              const target = pathSegments.slice(0, idx + 1).join('/');
+              return (
+                <React.Fragment key={target}>
+                  <span className="text-neutral-600">/</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditorState(null);
+                      loadDirectory(target);
+                    }}
+                    className="px-1 rounded text-neutral-300 hover:text-white hover:underline underline-offset-2 transition-colors"
+                  >
+                    {seg}
+                  </button>
+                </React.Fragment>
+              );
+            })}
+            <span className="text-neutral-600">/</span>
             {editorState.mode === 'create' ? (
               <input
                 type="text"
@@ -438,17 +466,17 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
                   );
                 }}
                 placeholder="index.html"
-                className="bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1 font-mono text-xs sm:text-sm text-neutral-100 focus:outline-none focus:border-blue-500 min-w-[180px]"
+                className="flex-1 min-w-[140px] max-w-[240px] bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1 font-mono text-xs sm:text-sm text-neutral-100 focus:outline-none focus:border-blue-500"
                 autoFocus
               />
             ) : (
-              <span className="font-mono text-xs sm:text-sm text-neutral-100 truncate">
+              <span className="text-neutral-100 font-semibold truncate max-w-full">
                 {editorState.path.split('/').pop()}
               </span>
             )}
-          </div>
+          </nav>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
             <select
               aria-label="Syntax highlight language"
               value={editorState.languageId}
@@ -463,7 +491,7 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
                     : null
                 )
               }
-              className="bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-blue-500"
+              className="flex-1 sm:flex-initial min-w-0 min-h-[38px] bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-blue-500"
             >
               {LANGUAGE_OPTIONS.map((opt) => (
                 <option key={opt.id} value={opt.id}>
@@ -476,21 +504,14 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
               type="button"
               disabled={savingFile}
               onClick={handleSaveEditor}
-              className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+              className="min-h-[38px] px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
-              <Save className="w-3.5 h-3.5" />
+              <Save className="w-3.5 h-3.5 shrink-0" />
               {savingFile
                 ? 'Saving...'
                 : editorState.mode === 'create'
                 ? 'Create File'
                 : 'Save Content'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditorState(null)}
-              className="px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-xs font-medium whitespace-nowrap"
-            >
-              Return to File Manager
             </button>
           </div>
         </div>
@@ -510,13 +531,13 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
           data-testid="codemirror-container"
           className="rounded border border-neutral-700 overflow-hidden bg-neutral-950"
         >
-          <div className="px-4 py-2 bg-neutral-900 border-b border-neutral-800 flex items-center justify-between text-xs text-neutral-500 font-mono">
-            <span>{editorState.mode === 'create' ? 'New File' : `/${editorState.path}`}</span>
-            <span>Ctrl+S to save</span>
+          <div className="px-4 py-2 bg-neutral-900 border-b border-neutral-800 flex items-center justify-between gap-2 text-xs text-neutral-500 font-mono">
+            <span className="truncate">{editorState.mode === 'create' ? 'New File' : `/${editorState.path}`}</span>
+            <span className="whitespace-nowrap shrink-0">Ctrl+S to save</span>
           </div>
           <CodeMirror
             value={editorState.content}
-            height="540px"
+            height="clamp(340px, 60vh, 560px)"
             theme={cmntyEditorTheme}
             extensions={cmExtensions}
             onChange={(value) =>
@@ -602,7 +623,7 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
           </nav>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto shrink-0">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2 w-full lg:w-auto shrink-0">
           <input
             ref={fileInputRef}
             type="file"
@@ -613,7 +634,7 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
           <button
             type="button"
             onClick={() => setModal({ type: 'create_dir', input: '' })}
-            className="flex-1 sm:flex-initial px-3.5 py-2 bg-neutral-800 hover:bg-neutral-700 border border-neutral-600 text-neutral-200 rounded text-xs sm:text-sm font-medium whitespace-nowrap"
+            className="col-span-2 sm:col-span-1 min-h-[40px] px-3.5 py-2 bg-neutral-800 hover:bg-neutral-700 border border-neutral-600 text-neutral-200 rounded text-xs sm:text-sm font-medium whitespace-nowrap"
           >
             Create Directory
           </button>
@@ -621,7 +642,7 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
             type="button"
             disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
-            className="flex-1 sm:flex-initial px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+            className="min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
           >
             <Upload className="w-3.5 h-3.5 shrink-0" />
             {uploading ? 'Uploading...' : 'Upload'}
@@ -638,7 +659,7 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
                 manualLanguage: false,
               })
             }
-            className="flex-1 sm:flex-initial px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs sm:text-sm font-medium whitespace-nowrap"
+            className="min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs sm:text-sm font-medium whitespace-nowrap"
           >
             New File
           </button>
@@ -707,14 +728,19 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
                     <button
                       type="button"
                       onClick={() => handleOpenEntry(entry)}
-                      className="text-sm text-neutral-200 hover:text-white truncate text-left font-medium"
+                      className="text-sm text-neutral-200 hover:text-white truncate text-left font-medium min-w-0"
                     >
-                      {entry.name}
+                      <span className="block truncate">{entry.name}</span>
+                      {entry.type === 'file' && (
+                        <span className="sm:hidden block text-[11px] font-mono tabular-nums text-neutral-500">
+                          {formatBytes(entry.size)}
+                        </span>
+                      )}
                     </button>
                   </div>
 
                   {/* Mode + Size + Relative Timestamp + Three-dots Menu */}
-                  <div className="flex items-center gap-4 sm:gap-6 shrink-0">
+                  <div className="flex items-center gap-3 sm:gap-6 shrink-0">
                     {entry.mode && (
                       <span className="hidden lg:inline font-mono text-xs text-neutral-500">
                         {entry.mode}
@@ -919,7 +945,7 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
           aria-labelledby="explorer-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         >
-          <div className="bg-neutral-800 border border-neutral-700 rounded-lg shadow-xl w-full max-w-md overflow-hidden">
+          <div className="bg-neutral-800 border border-neutral-700 rounded-lg shadow-xl w-full max-w-md max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between p-4 border-b border-neutral-700">
               <h3 id="explorer-modal-title" className="text-base font-semibold text-neutral-200">
                 {modal.type === 'create_dir'
@@ -1026,7 +1052,7 @@ export default function FileExplorer({ uuid }: FileExplorerProps) {
 
                 return (
                   <div className="space-y-4">
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       {roles.map((role) => (
                         <div key={role.label} className="bg-neutral-900 border border-neutral-700 rounded p-3 space-y-2">
                           <p className="text-xs font-semibold text-neutral-300">{role.label}</p>

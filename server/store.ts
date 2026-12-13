@@ -8,6 +8,7 @@ export interface PanelUser {
   email: string;
   passwordHash: string;
   rootAdmin: boolean;
+  registeredIp?: string;
   createdAt: string;
 }
 
@@ -18,12 +19,20 @@ export interface ServerAllocation {
   isDefault: boolean;
 }
 
+export interface ServerStartupConfig {
+  startupCommand: string;
+  dockerImage: string;
+  variables: Record<string, string>;
+  customEnv?: Record<string, string>;
+}
+
 export interface VpsServerRecord {
   uuid: string;
   name: string;
   ownerId: string;
   runtime: 'static' | 'node';
   entryFile: string;
+  startup?: ServerStartupConfig;
   allocations: ServerAllocation[];
   status: 'running' | 'stopped';
   createdAt: string;
@@ -33,10 +42,11 @@ export interface DomainRecord {
   id: number;
   server_uuid: string;
   domain: string;
+  root_domain?: string;
   allocation: string;
   cf_record_id: string;
   zone_id: string;
-  status: 'active' | 'error';
+  status: 'active' | 'pending' | 'error';
   tunnel_mode?: 'local_config' | 'remote_api';
   createdAt: string;
 }
@@ -49,6 +59,7 @@ export interface CloudflareConfigRecord {
   account_id?: string;
   tunnel_id?: string;
   auth_mode?: 'global_key' | 'api_token';
+  root_domains?: string[];
 }
 
 export interface PanelDatabase {
@@ -56,6 +67,7 @@ export interface PanelDatabase {
   servers: VpsServerRecord[];
   domains: DomainRecord[];
   cf_config: CloudflareConfigRecord;
+  registration_ips?: string[];
 }
 
 export interface PanelSecrets {
@@ -65,14 +77,12 @@ export interface PanelSecrets {
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const SERVERS_ROOT = path.join(DATA_DIR, 'servers');
-export const BIN_DIR = path.resolve(process.cwd(), 'bin');
 const DB_PATH = path.join(DATA_DIR, 'panel_db.json');
 const SECRETS_PATH = path.join(DATA_DIR, '.panel_secrets.json');
 
 export function ensureStorageDirs(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(SERVERS_ROOT, { recursive: true });
-  fs.mkdirSync(BIN_DIR, { recursive: true });
 }
 
 export function ensurePanelSecrets(secretsFile = SECRETS_PATH): PanelSecrets {
@@ -110,7 +120,7 @@ export function ensurePanelSecrets(secretsFile = SECRETS_PATH): PanelSecrets {
 export function readDb(): PanelDatabase {
   ensureStorageDirs();
   if (!fs.existsSync(DB_PATH)) {
-    return { users: [], servers: [], domains: [], cf_config: {} };
+    return { users: [], servers: [], domains: [], cf_config: {}, registration_ips: [] };
   }
   try {
     const raw = fs.readFileSync(DB_PATH, 'utf8');
@@ -120,9 +130,10 @@ export function readDb(): PanelDatabase {
       servers: Array.isArray(parsed.servers) ? parsed.servers : [],
       domains: Array.isArray(parsed.domains) ? parsed.domains : [],
       cf_config: parsed.cf_config && typeof parsed.cf_config === 'object' ? parsed.cf_config : {},
+      registration_ips: Array.isArray(parsed.registration_ips) ? parsed.registration_ips : [],
     };
   } catch {
-    return { users: [], servers: [], domains: [], cf_config: {} };
+    return { users: [], servers: [], domains: [], cf_config: {}, registration_ips: [] };
   }
 }
 

@@ -50,14 +50,35 @@ import {
   decodeTunnelTokenPayload,
   deleteCloudflareRecord,
   findZoneId,
+  isHostnameInRemoteTunnel,
   syncTunnelIngressAdd,
   syncTunnelIngressRemove,
 } from './server/tunnel.ts';
+import {
+  extractClientContext,
+  hasIpRegisteredAccount,
+  isGeoAccessAllowed,
+  recordIpRegistration,
+  renderGeoBlockedHtml,
+  resolveIpCountry,
+  type ClientRequestContext,
+} from './server/security.ts';
+import {
+  DOCKER_IMAGES,
+  getDefaultStartupConfig,
+  isValidEnvKey,
+  normalizeServerStartup,
+  parseSafeStartupInvocation,
+  resolveStartupCommand,
+  validateGitAddress,
+} from './server/startup.ts';
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_SECRET = getSessionSecret();
+const SESSION_COOKIE_NAME = 'cmnty_session';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 
 interface SessionPayload {
   uid: string;
@@ -68,6 +89,7 @@ interface SessionPayload {
 
 interface AuthenticatedRequest extends Request {
   user?: PanelUser;
+  clientContext?: ClientRequestContext & { country: string | null };
 }
 
 function signSessionToken(user: PanelUser): string {
@@ -75,7 +97,7 @@ function signSessionToken(user: PanelUser): string {
     uid: user.id,
     email: user.email,
     rootAdmin: user.rootAdmin,
-    exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
+    exp: Date.now() + SESSION_TTL_MS,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
@@ -101,12 +123,85 @@ function verifySessionToken(token: string): SessionPayload | null {
   }
 }
 
-function extractBearerUser(req: Request): PanelUser | null {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return null;
-  const token = header.slice('Bearer '.length).trim();
-  const payload = verifySessionToken(token);
-  if (!payload) return null;
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xfProto === 'https') return true;
+  const cfVisitor = String(req.headers['cf-visitor'] || '');
+  if (cfVisitor.includes('"https"')) return true;
+  return false;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'HttpOnly',
+    'Path=/',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function verifyCookieMutationOrigin(req: Request): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return true;
+  }
+  if (req.headers['x-requested-with'] === 'cmnty-panel') {
+    return true;
+  }
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const originHeader = String(req.headers.origin || req.headers.referer || '').trim();
+  if (!expectedHost || !originHeader) return false;
+  try {
+    const parsed = new URL(originHeader);
+    return parsed.host.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+function resolveUserFromPayload(payload: SessionPayload): PanelUser | null {
   const db = readDb();
   const user = db.users.find((u) => u.id === payload.uid);
   if (user) return user;
@@ -122,27 +217,61 @@ function extractBearerUser(req: Request): PanelUser | null {
   return null;
 }
 
+function extractAuthenticatedUser(
+  req: Request
+): { user: PanelUser; viaCookie: boolean; payload: SessionPayload } | null {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    const token = header.slice('Bearer '.length).trim();
+    const payload = verifySessionToken(token);
+    if (payload) {
+      const user = resolveUserFromPayload(payload);
+      if (user) return { user, viaCookie: false, payload };
+    }
+  }
+
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    const payload = verifySessionToken(cookieToken);
+    if (payload) {
+      const user = resolveUserFromPayload(payload);
+      if (user) return { user, viaCookie: true, payload };
+    }
+  }
+
+  return null;
+}
+
 function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const user = extractBearerUser(req);
-  if (!user) {
+  const authResult = extractAuthenticatedUser(req);
+  if (!authResult) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  req.user = user;
+  if (authResult.viaCookie && !verifyCookieMutationOrigin(req)) {
+    res.status(403).json({ error: 'Cross-origin mutation blocked.' });
+    return;
+  }
+  req.user = authResult.user;
   next();
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const user = extractBearerUser(req);
-  if (!user) {
+  const authResult = extractAuthenticatedUser(req);
+  if (!authResult) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  if (!user.rootAdmin) {
+  if (authResult.viaCookie && !verifyCookieMutationOrigin(req)) {
+    res.status(403).json({ error: 'Cross-origin mutation blocked.' });
+    return;
+  }
+  if (!authResult.user.rootAdmin) {
     res.status(403).json({ error: 'Administrator privileges required.' });
     return;
   }
-  req.user = user;
+  req.user = authResult.user;
   next();
 }
 
@@ -200,6 +329,34 @@ async function startApplication(): Promise<void> {
   const app = express();
   app.set('trust proxy', true);
 
+  // GeoIP Access Guard: allow only Indonesia (ID) & Malaysia (MY)
+  app.use((req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const ctx = extractClientContext(req);
+    resolveIpCountry(ctx.ip, ctx.cfCountry)
+      .then((country) => {
+        req.clientContext = { ...ctx, country };
+        if (!isGeoAccessAllowed(country, ctx.isLocalInternal)) {
+          console.warn(
+            `[security] Blocked non-ID/MY request: ip=${ctx.ip || 'unknown'} country=${country || 'UNKNOWN'} path=${req.path}`
+          );
+          if (req.path.startsWith('/api/') || req.headers.accept?.includes('application/json')) {
+            res.status(403).json({
+              error: 'Akses ditolak. Website ini hanya dapat diakses dari Indonesia (ID) dan Malaysia (MY).',
+              code: 'GEO_BLOCKED',
+              country: country || 'UNKNOWN',
+            });
+            return;
+          }
+          res.status(403).type('text/html; charset=utf-8').send(renderGeoBlockedHtml(country));
+          return;
+        }
+        next();
+      })
+      .catch((err) => {
+        next(err);
+      });
+  });
+
   // Virtual host routing for custom domains hitting Express directly
   app.use((req, res, next) => {
     const rawHost = (req.headers.host || '').split(':')[0].toLowerCase().trim();
@@ -225,19 +382,31 @@ async function startApplication(): Promise<void> {
   });
 
   // --- Auth Endpoints ---
-  app.get('/api/auth/status', (req, res) => {
+  app.get('/api/auth/status', (req: AuthenticatedRequest, res) => {
     const db = readDb();
-    const current = extractBearerUser(req);
+    const authResult = extractAuthenticatedUser(req);
+    const clientIp = req.clientContext?.ip || extractClientContext(req).ip;
+
+    if (authResult) {
+      // Sliding refresh if session cookie has less than 5 days remaining
+      const fiveDaysMs = 1000 * 60 * 60 * 24 * 5;
+      if (authResult.viaCookie && authResult.payload.exp - Date.now() < fiveDaysMs) {
+        setSessionCookie(req, res, signSessionToken(authResult.user));
+      }
+    }
+
     res.json({
       initialized: db.users.length > 0,
       envPasscodeConfigured: Boolean(process.env.ADMIN_PASSCODE),
-      user: current
-        ? { id: current.id, email: current.email, rootAdmin: current.rootAdmin }
+      canRegister: !hasIpRegisteredAccount(db, clientIp),
+      clientCountry: req.clientContext?.country || null,
+      user: authResult
+        ? { id: authResult.user.id, email: authResult.user.email, rootAdmin: authResult.user.rootAdmin }
         : null,
     });
   });
 
-  app.post('/api/auth/setup', (req, res) => {
+  app.post('/api/auth/setup', (req: AuthenticatedRequest, res) => {
     const db = readDb();
     if (db.users.length > 0 || process.env.ADMIN_PASSCODE) {
       res.status(409).json({ error: 'Panel administrator has already been configured.' });
@@ -253,16 +422,19 @@ async function startApplication(): Promise<void> {
       res.status(422).json({ error: 'Password must be at least 8 characters.' });
       return;
     }
+    const clientIp = req.clientContext?.ip || extractClientContext(req).ip;
     const user: PanelUser = {
       id: crypto.randomUUID(),
       email,
       passwordHash: hashPassword(password),
       rootAdmin: true,
+      registeredIp: clientIp || undefined,
       createdAt: new Date().toISOString(),
     };
     db.users.push(user);
     writeDb(db);
     const token = signSessionToken(user);
+    setSessionCookie(req, res, token);
     res.status(201).json({
       token,
       user: { id: user.id, email: user.email, rootAdmin: user.rootAdmin },
@@ -287,6 +459,7 @@ async function startApplication(): Promise<void> {
           createdAt: new Date().toISOString(),
         };
         const token = signSessionToken(adminUser);
+        setSessionCookie(req, res, token);
         res.json({
           token,
           user: { id: adminUser.id, email: adminUser.email, rootAdmin: true },
@@ -301,18 +474,29 @@ async function startApplication(): Promise<void> {
       return;
     }
     const token = signSessionToken(found);
+    setSessionCookie(req, res, token);
     res.json({
       token,
       user: { id: found.id, email: found.email, rootAdmin: found.rootAdmin },
     });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', (req: AuthenticatedRequest, res) => {
     const db = readDb();
     if (db.users.length === 0) {
       res.status(400).json({ error: 'Claim panel administrator first.' });
       return;
     }
+
+    const ctx = req.clientContext || { ...extractClientContext(req), country: null };
+    if (hasIpRegisteredAccount(db, ctx.ip)) {
+      res.status(429).json({
+        error: 'Batas registrasi tercapai: Setiap alamat IP hanya diperbolehkan membuat 1 akun.',
+        code: 'IP_REGISTRATION_LIMIT',
+      });
+      return;
+    }
+
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
     if (!email || !email.includes('@') || password.length < 8) {
@@ -328,15 +512,23 @@ async function startApplication(): Promise<void> {
       email,
       passwordHash: hashPassword(password),
       rootAdmin: false,
+      registeredIp: ctx.ip || undefined,
       createdAt: new Date().toISOString(),
     };
     db.users.push(user);
+    recordIpRegistration(db, ctx.ip);
     writeDb(db);
     const token = signSessionToken(user);
+    setSessionCookie(req, res, token);
     res.status(201).json({
       token,
       user: { id: user.id, email: user.email, rootAdmin: user.rootAdmin },
     });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   // --- VPS Server Management ---
@@ -349,8 +541,16 @@ async function startApplication(): Promise<void> {
     const enriched = visible.map((s) => {
       const runtime = getRuntimeSnapshot(s.uuid);
       const domainCount = db.domains.filter((d) => d.server_uuid === s.uuid).length;
+      const startup = normalizeServerStartup(s);
+      const resolvedStartupCommand = resolveStartupCommand(
+        startup.startupCommand,
+        startup.variables,
+        s.allocations[0]?.port
+      );
       return {
         ...s,
+        startup,
+        resolvedStartupCommand,
         isRunning: runtime.isRunning,
         uptimeSeconds: runtime.uptimeSeconds,
         fileCount: runtime.fileCount,
@@ -364,7 +564,9 @@ async function startApplication(): Promise<void> {
   app.post('/api/servers', requireAuth, async (req: AuthenticatedRequest, res) => {
     const name = String(req.body?.name || '').trim();
     const runtime = req.body?.runtime === 'node' ? 'node' : 'static';
-    const entryFile = String(req.body?.entryFile || (runtime === 'node' ? 'server.js' : 'index.html')).trim();
+    const defaultEntry = runtime === 'node' ? 'index.js' : 'index.html';
+    const rawEntry = typeof req.body?.entryFile === 'string' ? req.body.entryFile.trim() : '';
+    const entryFile = rawEntry || defaultEntry;
 
     if (!name || name.length > 60) {
       res.status(422).json({ error: 'Server name is required (1-60 characters).' });
@@ -375,23 +577,31 @@ async function startApplication(): Promise<void> {
     try {
       const port = await allocateNextFreePort(db);
       const uuid = crypto.randomUUID().slice(0, 8);
+      const startup = getDefaultStartupConfig(runtime, entryFile);
       const newServer: VpsServerRecord = {
         uuid,
         name,
         ownerId: req.user!.id,
         runtime,
         entryFile,
+        startup,
         allocations: [{ id: Date.now(), ip: '127.0.0.1', port, isDefault: true }],
         status: 'running',
         createdAt: new Date().toISOString(),
       };
 
-      provisionServerWorkspace(uuid, name, runtime);
+      provisionServerWorkspace(uuid, name, runtime, entryFile);
       await startServerRuntime(newServer);
 
       db.servers.push(newServer);
       writeDb(db);
-      res.status(201).json({ server: { ...newServer, isRunning: true } });
+      res.status(201).json({
+        server: {
+          ...newServer,
+          resolvedStartupCommand: resolveStartupCommand(startup.startupCommand, startup.variables, port),
+          isRunning: true,
+        },
+      });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to provision server.' });
     }
@@ -407,12 +617,185 @@ async function startApplication(): Promise<void> {
     const db = readDb();
     const runtime = getRuntimeSnapshot(server.uuid);
     const domainCount = db.domains.filter((d) => d.server_uuid === server.uuid).length;
+    const startup = normalizeServerStartup(server);
     res.json({
       server: {
         ...server,
+        startup,
+        resolvedStartupCommand: resolveStartupCommand(
+          startup.startupCommand,
+          startup.variables,
+          server.allocations[0]?.port
+        ),
         ...runtime,
         domainCount,
       },
+    });
+  });
+
+  // --- Pterodactyl-style Server Startup Configuration ---
+  app.get('/api/servers/:uuid/startup', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authRes = getAuthorizedServer(req, String(req.params.uuid));
+    if ('error' in authRes) {
+      res.status(authRes.errorStatus).json({ error: authRes.error });
+      return;
+    }
+    const { server } = authRes;
+    const startup = normalizeServerStartup(server);
+    res.json({
+      runtime: server.runtime,
+      startup,
+      resolvedCommand: resolveStartupCommand(
+        startup.startupCommand,
+        startup.variables,
+        server.allocations[0]?.port
+      ),
+      dockerImages: DOCKER_IMAGES,
+    });
+  });
+
+  app.put('/api/servers/:uuid/startup', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const authRes = getAuthorizedServer(req, String(req.params.uuid));
+    if ('error' in authRes) {
+      res.status(authRes.errorStatus).json({ error: authRes.error });
+      return;
+    }
+
+    const db = readDb();
+    const target = db.servers.find((s) => s.uuid === authRes.server.uuid);
+    if (!target) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+
+    const currentStartup = normalizeServerStartup(target);
+    const requestedImageId =
+      typeof req.body?.dockerImage === 'string' && req.body.dockerImage.trim()
+        ? req.body.dockerImage.trim()
+        : currentStartup.dockerImage;
+
+    const imageMeta = DOCKER_IMAGES.find((img) => img.id === requestedImageId);
+    if (!imageMeta) {
+      res.status(422).json({ error: 'Selected Docker image is not supported.' });
+      return;
+    }
+
+    const nextRuntime: 'static' | 'node' = imageMeta.runtime;
+    const rawVars = req.body?.variables && typeof req.body.variables === 'object' ? req.body.variables : {};
+    const defaultForNext = getDefaultStartupConfig(nextRuntime);
+
+    const nextVariables: Record<string, string> = { ...defaultForNext.variables };
+    if (target.runtime === nextRuntime) {
+      Object.assign(nextVariables, currentStartup.variables);
+    }
+    for (const [key, val] of Object.entries(rawVars as Record<string, unknown>)) {
+      if (/^[A-Z0-9_]{1,40}$/.test(key) && typeof val === 'string') {
+        nextVariables[key] = val.trim();
+      }
+    }
+
+    const mainFile = (nextVariables.MAIN_FILE || (nextRuntime === 'node' ? 'index.js' : 'index.html'))
+      .replace(/^\/home\/container\//, '')
+      .trim();
+    if (!mainFile) {
+      res.status(422).json({ error: 'MAIN_FILE cannot be empty.' });
+      return;
+    }
+
+    const serverDir = getServerDir(target.uuid);
+    try {
+      resolveConfinedPath(serverDir, mainFile);
+    } catch {
+      res.status(422).json({ error: 'MAIN_FILE must be a valid relative path inside /home/container.' });
+      return;
+    }
+    nextVariables.MAIN_FILE = mainFile;
+
+    if (nextVariables.GIT_ADDRESS) {
+      const checkedGit = validateGitAddress(nextVariables.GIT_ADDRESS);
+      if (checkedGit === null) {
+        res.status(422).json({ error: 'GIT_ADDRESS must be a valid public HTTPS repository URL.' });
+        return;
+      }
+      nextVariables.GIT_ADDRESS = checkedGit;
+    }
+
+    if (nextVariables.NODE_ENV && nextVariables.NODE_ENV !== 'production' && nextVariables.NODE_ENV !== 'development') {
+      nextVariables.NODE_ENV = 'production';
+    }
+
+    const rawCmd =
+      typeof req.body?.startupCommand === 'string' && req.body.startupCommand.trim()
+        ? req.body.startupCommand.trim()
+        : target.runtime === nextRuntime
+        ? currentStartup.startupCommand
+        : imageMeta.defaultCommand;
+
+    const resolvedCommand = resolveStartupCommand(
+      rawCmd,
+      nextVariables,
+      target.allocations[0]?.port
+    );
+
+    try {
+      parseSafeStartupInvocation(resolvedCommand, nextRuntime, serverDir);
+    } catch (err) {
+      res.status(422).json({
+        error: err instanceof Error ? err.message : 'Invalid startup command.',
+      });
+      return;
+    }
+
+    const nextCustomEnv: Record<string, string> = {};
+    if (req.body?.customEnv && typeof req.body.customEnv === 'object') {
+      for (const [k, v] of Object.entries(req.body.customEnv as Record<string, unknown>)) {
+        const cleanKey = k.trim();
+        if (!cleanKey) continue;
+        if (!isValidEnvKey(cleanKey)) {
+          res.status(422).json({
+            error: `Invalid or reserved environment variable name "${cleanKey}".`,
+          });
+          return;
+        }
+        nextCustomEnv[cleanKey] = typeof v === 'string' ? v : String(v ?? '');
+      }
+    } else if (currentStartup.customEnv) {
+      Object.assign(nextCustomEnv, currentStartup.customEnv);
+    }
+
+    target.runtime = nextRuntime;
+    target.entryFile = mainFile;
+    target.startup = {
+      startupCommand: rawCmd,
+      dockerImage: imageMeta.id,
+      variables: nextVariables,
+      customEnv: nextCustomEnv,
+    };
+
+    const shouldRestart = Boolean(req.body?.restart);
+    if (shouldRestart) {
+      try {
+        await restartServerRuntime(target);
+        target.status = 'running';
+      } catch (err) {
+        writeDb(db);
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Startup saved, but restart failed.',
+          startup: target.startup,
+          resolvedCommand,
+        });
+        return;
+      }
+    }
+
+    writeDb(db);
+    res.json({
+      message: shouldRestart
+        ? 'Startup settings saved and server restarted.'
+        : 'Startup settings saved.',
+      runtime: target.runtime,
+      startup: target.startup,
+      resolvedCommand,
     });
   });
 
@@ -820,7 +1203,7 @@ async function startApplication(): Promise<void> {
     }
   });
 
-  // --- Blueprint Extension Routes: Custom Domains (Client API) ---
+  // --- Blueprint Extension Routes: Free Subdomains (Client API) ---
   app.get('/api/client/extensions/webdomains/servers/:uuid', requireAuth, (req: AuthenticatedRequest, res) => {
     const authRes = getAuthorizedServer(req, String(req.params.uuid));
     if ('error' in authRes) {
@@ -829,7 +1212,10 @@ async function startApplication(): Promise<void> {
     }
     const db = readDb();
     const domains = db.domains.filter((d) => d.server_uuid === authRes.server.uuid);
-    res.json({ domains });
+    res.json({
+      domains,
+      rootDomains: db.cf_config.root_domains || [],
+    });
   });
 
   app.post('/api/client/extensions/webdomains/servers/:uuid', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -839,34 +1225,76 @@ async function startApplication(): Promise<void> {
       return;
     }
     const { server } = authRes;
-    const domain = validateDomainHostname(String(req.body?.domain || ''));
-    const allocationRaw = String(req.body?.allocation || '').trim();
-    const parsedAlloc = parseAllocation(allocationRaw);
+    const db = readDb();
+    const cf = db.cf_config;
+    const rootDomains = cf.root_domains || [];
 
-    if (!domain) {
-      res.status(422).json({ error: 'Invalid domain name. Enter a valid hostname like app.domainkamu.com.' });
+    if (!cf.encrypted_api_key || !cf.tunnel_cname) {
+      res.status(400).json({ error: 'Admin belum mengonfigurasi Cloudflare API dan Tunnel.' });
       return;
     }
+    if (rootDomains.length === 0) {
+      res.status(400).json({ error: 'Admin belum menambahkan domain root untuk subdomain gratis.' });
+      return;
+    }
+
+    const allocationRaw = String(req.body?.allocation || '').trim();
+    const parsedAlloc = parseAllocation(allocationRaw);
     if (!parsedAlloc) {
       res.status(422).json({ error: 'Invalid allocation format.' });
       return;
     }
-
     const ownedAlloc = server.allocations.some((a) => `${a.ip}:${a.port}` === `${parsedAlloc.ip}:${parsedAlloc.port}`);
     if (!ownedAlloc) {
       res.status(422).json({ error: 'Selected allocation does not belong to this server.' });
       return;
     }
 
-    const db = readDb();
-    if (db.domains.some((d) => d.domain === domain)) {
-      res.status(409).json({ error: 'Domain is already attached to a server.' });
+    const rawRoot = String(req.body?.rootDomain || '').trim().toLowerCase().replace(/\.+$/, '');
+    const rawSub = String(req.body?.subdomain || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+
+    let chosenRoot = rawRoot;
+    let chosenSub = rawSub;
+
+    if (!chosenRoot && typeof req.body?.domain === 'string') {
+      const candidate = validateDomainHostname(req.body.domain);
+      if (candidate) {
+        const matchedRoot = [...rootDomains]
+          .sort((a, b) => b.length - a.length)
+          .find((r) => candidate.endsWith(`.${r}`));
+        if (matchedRoot) {
+          chosenRoot = matchedRoot;
+          chosenSub = candidate.slice(0, -(matchedRoot.length + 1));
+        }
+      }
+    }
+
+    if (!chosenRoot || !rootDomains.includes(chosenRoot)) {
+      res.status(422).json({ error: 'Pilih domain root yang tersedia dari daftar Admin.' });
       return;
     }
 
-    const cf = db.cf_config;
-    if (!cf.encrypted_api_key || !cf.tunnel_cname) {
-      res.status(400).json({ error: 'Admin has not configured Cloudflare or Tunnel CNAME.' });
+    if (!chosenSub || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(chosenSub)) {
+      res.status(422).json({
+        error: 'Nama subdomain tidak valid. Gunakan huruf kecil, angka, dan tanda hubung (contoh: myapp).',
+      });
+      return;
+    }
+
+    const domain = validateDomainHostname(`${chosenSub}.${chosenRoot}`);
+    if (!domain) {
+      res.status(422).json({ error: 'Kombinasi subdomain dan domain root tidak valid.' });
+      return;
+    }
+
+    const panelHost = (req.get('host') || '').split(':')[0].toLowerCase().trim();
+    if (panelHost && domain === panelHost) {
+      res.status(409).json({ error: 'Subdomain ini dipakai oleh panel dan tidak dapat digunakan.' });
+      return;
+    }
+
+    if (db.domains.some((d) => d.domain === domain)) {
+      res.status(409).json({ error: `Subdomain ${domain} sudah dipakai oleh server lain.` });
       return;
     }
 
@@ -878,18 +1306,25 @@ async function startApplication(): Promise<void> {
       return;
     }
 
+    const alreadyInTunnel = await isHostnameInRemoteTunnel(domain, cf, auth);
+    if (alreadyInTunnel) {
+      res.status(409).json({ error: `Subdomain ${domain} sudah terdaftar di rute Cloudflare Tunnel.` });
+      return;
+    }
+
     let zoneId = '';
     try {
-      zoneId = await findZoneId(domain, auth);
+      zoneId = await findZoneId(chosenRoot, auth);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Cloudflare zone lookup failed.';
-      console.error(`[webdomains] findZoneId error for ${domain}:`, msg);
-      res.status(502).json({ error: msg });
+      res.status(422).json({ error: msg });
       return;
     }
 
     if (!zoneId) {
-      res.status(400).json({ error: 'Domain not found in your Cloudflare account.' });
+      res.status(422).json({
+        error: `Domain root "${chosenRoot}" tidak ditemukan di akun Cloudflare Admin.`,
+      });
       return;
     }
 
@@ -899,7 +1334,7 @@ async function startApplication(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Cloudflare DNS record creation failed.';
       console.error(`[webdomains] createCloudflareCname error for ${domain}:`, msg);
-      res.status(502).json({ error: msg });
+      res.status(422).json({ error: msg });
       return;
     }
 
@@ -907,6 +1342,7 @@ async function startApplication(): Promise<void> {
       id: Date.now() + Math.floor(Math.random() * 900 + 100),
       server_uuid: server.uuid,
       domain,
+      root_domain: chosenRoot,
       allocation: `${parsedAlloc.ip}:${parsedAlloc.port}`,
       cf_record_id: cfRecordId,
       zone_id: zoneId,
@@ -926,14 +1362,17 @@ async function startApplication(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to update tunnel config.';
       console.error(`[webdomains] syncTunnelIngressAdd error for ${domain}:`, msg);
-      await deleteCloudflareRecord(zoneId, cfRecordId, auth).catch(() => {});
+      await deleteCloudflareRecord(newRecord.zone_id, newRecord.cf_record_id, auth).catch(() => {});
       res.status(500).json({ error: msg });
       return;
     }
 
     db.domains.push(newRecord);
     writeDb(db);
-    res.status(201).json({ message: 'Domain created successfully.', domain: newRecord });
+    res.status(201).json({
+      message: `Subdomain ${domain} aktif dan siap diakses lewat HTTPS.`,
+      domain: newRecord,
+    });
   });
 
   app.delete('/api/client/extensions/webdomains/servers/:uuid/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -972,13 +1411,14 @@ async function startApplication(): Promise<void> {
     res.json({ message: 'Deleted.' });
   });
 
-  // --- Blueprint Extension Routes: Admin Config (Application API) ---
+  // --- Blueprint Extension Routes: Admin Config & Root Domains (Application API) ---
   app.get('/api/application/extensions/webdomains/config', requireAdmin, (_req, res) => {
     const db = readDb();
     const cf = db.cf_config;
     res.json({
       cf_email: cf.email || '',
       tunnel_cname: cf.tunnel_cname || '',
+      root_domains: cf.root_domains || [],
       has_api_key: Boolean(cf.encrypted_api_key),
       has_tunnel_token: Boolean(cf.encrypted_tunnel_token),
       account_id: cf.account_id || '',
@@ -986,7 +1426,7 @@ async function startApplication(): Promise<void> {
     });
   });
 
-  app.post('/api/application/extensions/webdomains/config', requireAdmin, (req, res) => {
+  app.post('/api/application/extensions/webdomains/config', requireAdmin, async (req, res) => {
     const db = readDb();
     const cf = db.cf_config;
     const secret = getEncryptionSecret();
@@ -1031,6 +1471,76 @@ async function startApplication(): Promise<void> {
       account_id: cf.account_id || '',
       tunnel_id: cf.tunnel_id || '',
       tunnel_cname: cf.tunnel_cname || '',
+      root_domains: cf.root_domains || [],
+    });
+  });
+
+  app.post('/api/application/extensions/webdomains/root-domains', requireAdmin, async (req, res) => {
+    const cleanRoot = validateDomainHostname(String(req.body?.domain || ''));
+    if (!cleanRoot) {
+      res.status(422).json({ error: 'Domain root tidak valid. Contoh: cmntydev.cv' });
+      return;
+    }
+
+    const db = readDb();
+    const cf = db.cf_config;
+    const existing = cf.root_domains || [];
+    if (existing.includes(cleanRoot)) {
+      res.status(409).json({ error: `Domain root ${cleanRoot} sudah ada.` });
+      return;
+    }
+
+    if (!cf.encrypted_api_key) {
+      res.status(400).json({ error: 'Simpan Cloudflare API Key / Token terlebih dahulu sebelum menambahkan domain root.' });
+      return;
+    }
+
+    let auth;
+    try {
+      auth = buildCloudflareAuth(cf);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to decrypt API Key.' });
+      return;
+    }
+
+    try {
+      const zoneId = await findZoneId(cleanRoot, auth);
+      if (!zoneId) {
+        res.status(422).json({
+          error: `Domain "${cleanRoot}" tidak ditemukan di akun Cloudflare kamu. Tambahkan domain tersebut ke Cloudflare terlebih dahulu.`,
+        });
+        return;
+      }
+    } catch (err) {
+      res.status(422).json({
+        error: err instanceof Error ? err.message : 'Gagal memeriksa domain di Cloudflare.',
+      });
+      return;
+    }
+
+    cf.root_domains = [...existing, cleanRoot];
+    db.cf_config = cf;
+    writeDb(db);
+    res.status(201).json({
+      message: `Domain root ${cleanRoot} berhasil ditambahkan.`,
+      root_domains: cf.root_domains,
+    });
+  });
+
+  app.delete('/api/application/extensions/webdomains/root-domains/:domain', requireAdmin, (req, res) => {
+    const target = String(req.params.domain || '').trim().toLowerCase();
+    const db = readDb();
+    const current = db.cf_config.root_domains || [];
+    const next = current.filter((d) => d !== target);
+    if (next.length === current.length) {
+      res.status(404).json({ error: 'Root domain not found.' });
+      return;
+    }
+    db.cf_config.root_domains = next;
+    writeDb(db);
+    res.json({
+      message: `Domain root ${target} dihapus.`,
+      root_domains: next,
     });
   });
 
