@@ -45,6 +45,7 @@ export interface VpsServer {
   status: 'running' | 'stopped';
   createdAt: string;
   isRunning?: boolean;
+  phase?: 'stopped' | 'installing' | 'building' | 'starting' | 'running' | 'crashed';
   uptimeSeconds?: number;
   fileCount?: number;
   totalBytes?: number;

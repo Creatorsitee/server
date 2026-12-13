@@ -85,13 +85,67 @@ export async function findZoneId(domain: string, auth: CloudflareAuth): Promise<
   return '';
 }
 
+export interface CloudflareDnsRecordSummary {
+  id: string;
+  type: string;
+  name?: string;
+  content: string;
+  proxied?: boolean;
+}
+
+export function classifyExistingDnsConflict(
+  records: CloudflareDnsRecordSummary[],
+  domain: string,
+  tunnelCnameTarget: string
+): string | null {
+  const cleanDomain = domain.trim().toLowerCase().replace(/\.$/, '');
+  const cleanTarget = tunnelCnameTarget.trim().toLowerCase().replace(/\.$/, '');
+  const matching = records.filter(
+    (r) => !r.name || r.name.trim().toLowerCase().replace(/\.$/, '') === cleanDomain
+  );
+  if (matching.length === 0) return null;
+
+  const nonTunnelRecords = matching.filter((r) => {
+    if (r.type.toUpperCase() !== 'CNAME') return true;
+    const target = (r.content || '').trim().toLowerCase().replace(/\.$/, '');
+    return target !== cleanTarget;
+  });
+
+  if (nonTunnelRecords.length > 0) {
+    const summary = nonTunnelRecords
+      .slice(0, 3)
+      .map((r) => `${r.type} (${r.content})`)
+      .join(', ');
+    return `Subdomain ${cleanDomain} sudah memiliki DNS record eksternal [${summary}] yang bukan milik Cloudflare Tunnel sehingga tidak dapat diubah atau ditimpa.`;
+  }
+
+  return `Subdomain ${cleanDomain} sudah terdaftar di Cloudflare DNS dan tidak dapat dipakai ulang.`;
+}
+
 export async function createCloudflareCname(
   zoneId: string,
   domain: string,
   cnameTarget: string,
-  auth: CloudflareAuth
+  auth: CloudflareAuth,
+  fetcher: typeof fetch = fetch
 ): Promise<string> {
-  const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`, {
+  // Pre-check existing DNS records so non-tunnel records (e.g., Vercel CNAME, A, AAAA, TXT) are never altered or overwritten
+  const existingRes = await fetcher(
+    `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(domain)}`,
+    { headers: auth.headers }
+  );
+  if (existingRes.ok) {
+    const existingData = (await existingRes.json()) as {
+      success?: boolean;
+      result?: CloudflareDnsRecordSummary[];
+    };
+    const conflictMsg = classifyExistingDnsConflict(existingData.result || [], domain, cnameTarget);
+    if (conflictMsg) {
+      throw new Error(conflictMsg);
+    }
+  }
+
+  const res = await fetcher(`https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`, {
     method: 'POST',
     headers: auth.headers,
     body: JSON.stringify({
@@ -113,53 +167,57 @@ export async function createCloudflareCname(
 
   const firstErr = data.errors?.[0];
   const msg = firstErr?.message || 'Cloudflare API error';
-  const isConflict = firstErr?.code === 81053 || /already exists/i.test(msg);
-
-  if (isConflict) {
-    const existingRes = await fetch(
-      `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(domain)}`,
-      { headers: auth.headers }
+  if (firstErr?.code === 81053 || /already exists/i.test(msg)) {
+    throw new Error(
+      `Subdomain ${domain} sudah memiliki DNS record di Cloudflare dan tidak dapat diubah atau ditimpa.`
     );
-    if (existingRes.ok) {
-      const existingData = (await existingRes.json()) as {
-        success?: boolean;
-        result?: Array<{ id: string; type: string; content: string; proxied?: boolean }>;
-      };
-      const records = existingData.result || [];
-      const matchingCname = records.find(
-        (r) =>
-          r.type === 'CNAME' &&
-          r.content.toLowerCase().replace(/\.$/, '') === cnameTarget.toLowerCase().replace(/\.$/, '')
-      );
-      if (matchingCname) {
-        if (!matchingCname.proxied) {
-          await fetch(
-            `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(matchingCname.id)}`,
-            {
-              method: 'PATCH',
-              headers: auth.headers,
-              body: JSON.stringify({ proxied: true }),
-            }
-          ).catch(() => {});
-        }
-        return matchingCname.id;
-      }
-
-      const conflictTypes = records.map((r) => r.type).filter((t) => ['A', 'AAAA', 'CNAME'].includes(t));
-      if (conflictTypes.length > 0) {
-        throw new Error(
-          `DNS record (${conflictTypes.join('/')}) untuk ${domain} sudah ada di Cloudflare. Hapus record lama tersebut di dashboard DNS Cloudflare lalu coba lagi.`
-        );
-      }
-    }
   }
 
   throw new Error(`Cloudflare: ${msg}`);
 }
 
-export async function deleteCloudflareRecord(zoneId: string, recordId: string, auth: CloudflareAuth): Promise<void> {
+export async function deleteCloudflareRecord(
+  zoneId: string,
+  recordId: string,
+  auth: CloudflareAuth,
+  expectedDomain?: string,
+  expectedTunnelCname?: string,
+  fetcher: typeof fetch = fetch
+): Promise<void> {
   if (!zoneId || !recordId) return;
-  await fetch(
+
+  // Guard: verify the record is still our tunnel CNAME before deleting, so external records (e.g., Vercel CNAME) are never touched
+  if (expectedDomain && expectedTunnelCname) {
+    try {
+      const checkRes = await fetcher(
+        `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(recordId)}`,
+        { headers: auth.headers }
+      );
+      if (checkRes.ok) {
+        const checkData = (await checkRes.json()) as {
+          success?: boolean;
+          result?: CloudflareDnsRecordSummary;
+        };
+        const rec = checkData.result;
+        if (rec) {
+          const recName = (rec.name || '').trim().toLowerCase().replace(/\.$/, '');
+          const expName = expectedDomain.trim().toLowerCase().replace(/\.$/, '');
+          const recTarget = (rec.content || '').trim().toLowerCase().replace(/\.$/, '');
+          const expTarget = expectedTunnelCname.trim().toLowerCase().replace(/\.$/, '');
+          if (rec.type.toUpperCase() !== 'CNAME' || recName !== expName || recTarget !== expTarget) {
+            console.warn(
+              `[webdomains] Skipped deleting non-tunnel DNS record ${recordId} (${rec.type} ${recName} -> ${recTarget})`
+            );
+            return;
+          }
+        }
+      }
+    } catch {
+      // continue to delete only if check succeeded or record is already gone
+    }
+  }
+
+  await fetcher(
     `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(recordId)}`,
     {
       method: 'DELETE',

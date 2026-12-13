@@ -1,6 +1,104 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
+export const RESERVED_SUBDOMAIN_LABELS = new Set([
+  'api',
+  'admin',
+  'administrator',
+  'panel',
+  'hosting',
+  'bypass',
+  'www',
+  'mail',
+  'webmail',
+  'smtp',
+  'imap',
+  'pop',
+  'pop3',
+  'ftp',
+  'sftp',
+  'ssh',
+  'vpn',
+  'proxy',
+  'cdn',
+  'ns',
+  'ns1',
+  'ns2',
+  'ns3',
+  'ns4',
+  'dns',
+  'auth',
+  'oauth',
+  'sso',
+  'login',
+  'logout',
+  'register',
+  'signup',
+  'signin',
+  'dashboard',
+  'portal',
+  'console',
+  'status',
+  'root',
+  'system',
+  'sys',
+  'internal',
+  'localhost',
+  'local',
+  'cloudflare',
+  'cf',
+  'tunnel',
+  'cpanel',
+  'whm',
+  'plesk',
+  'autodiscover',
+  'autoconfig',
+  'billing',
+  'support',
+  'help',
+  'security',
+  'abuse',
+  'noc',
+  'postmaster',
+  'hostmaster',
+  'webmaster',
+  'server',
+  'vps',
+  'node',
+  'db',
+  'database',
+  'sql',
+  'redis',
+  'git',
+  'ci',
+  'cd',
+  'webhook',
+  'webhooks',
+  'socket',
+  'ws',
+  'wss',
+  'static',
+  'assets',
+  'edge',
+  'gateway',
+  'metrics',
+  'telemetry',
+  'health',
+  'healthcheck',
+]);
+
+export function findReservedSubdomainLabel(subdomainPrefix: string): string | null {
+  const clean = subdomainPrefix.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!clean) return null;
+  const labels = clean.split('.').filter(Boolean);
+  for (const label of labels) {
+    if (RESERVED_SUBDOMAIN_LABELS.has(label)) {
+      return label;
+    }
+  }
+  return null;
+}
+
 export function validateDomainHostname(raw: string): string | null {
   const cleaned = raw.trim().toLowerCase().replace(/\.$/, '');
   if (!cleaned || cleaned.length > 253) return null;

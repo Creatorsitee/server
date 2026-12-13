@@ -51,6 +51,7 @@ export const DEFAULT_STATIC_IMAGE = 'ghcr.io/cmnty/static-web:nginx';
 const RESERVED_ENV_KEYS = new Set([
   'PORT',
   'HOST',
+  'HOSTNAME',
   'SERVER_PORT',
   'SERVER_IP',
   'PATH',
@@ -75,6 +76,7 @@ export function getDefaultStartupConfig(
         MAIN_FILE: (existingEntryFile || 'index.js').trim() || 'index.js',
         NODE_ARGS: '',
         NODE_ENV: 'production',
+        BUILD_COMMAND: '',
         NPM_COMMAND: 'start',
         AUTO_INSTALL: '0',
         AUTO_UPDATE: '0',
@@ -93,6 +95,10 @@ export function getDefaultStartupConfig(
       MAIN_FILE: (existingEntryFile || 'index.html').trim() || 'index.html',
       FALLBACK_FILE: '404.html',
       CACHE_CONTROL: 'no-cache',
+      AUTO_UPDATE: '0',
+      GIT_ADDRESS: '',
+      BRANCH: '',
+      USER_UPLOAD: '0',
     },
     customEnv: {},
   };
@@ -170,9 +176,14 @@ export function resolveStartupCommand(
 }
 
 export interface ParsedStartupInvocation {
-  executable: 'node' | 'npm' | 'static-serve';
+  executable: 'node' | 'npm' | 'npx' | 'static-serve';
   args: string[];
   resolvedEntryFile?: string;
+}
+
+export interface ParsedBuildInvocation {
+  executable: 'npm' | 'npx' | 'node';
+  args: string[];
 }
 
 const SHELL_METACHARS_PATTERN = /[;&|`$<>()\n\r]/;
@@ -209,6 +220,56 @@ function tokenizeCommand(input: string): string[] {
     tokens.push(current);
   }
   return tokens;
+}
+
+export function parseSafeBuildInvocation(
+  buildCommand: string,
+  serverDir: string
+): ParsedBuildInvocation | null {
+  const trimmed = buildCommand.trim();
+  if (!trimmed) return null;
+  if (SHELL_METACHARS_PATTERN.test(trimmed)) {
+    throw new Error('Build command contains disallowed shell operators (; & | ` $ < >).');
+  }
+  const tokens = tokenizeCommand(trimmed);
+  if (tokens.length === 0) return null;
+
+  const cmd = tokens[0].toLowerCase();
+  const rest = tokens.slice(1);
+
+  if (cmd === 'npm') {
+    const sub = (rest[0] || '').toLowerCase();
+    if (sub === 'run') {
+      const scriptName = rest[1] || '';
+      if (!/^[a-zA-Z0-9:_-]+$/.test(scriptName)) {
+        throw new Error('Invalid npm build script name.');
+      }
+      return { executable: 'npm', args: ['run', scriptName, ...rest.slice(2)] };
+    }
+    if (sub === 'install' || sub === 'ci' || sub === 'build') {
+      return { executable: 'npm', args: [sub, ...rest.slice(1)] };
+    }
+    throw new Error('Allowed npm build commands are "npm run <script>", "npm install", "npm ci", or "npm build".');
+  }
+
+  if (cmd === 'npx') {
+    const binName = rest[0] || '';
+    if (!/^[a-zA-Z0-9@._/-]+$/.test(binName)) {
+      throw new Error('Invalid npx binary name in build command.');
+    }
+    return { executable: 'npx', args: ['--no-install', binName, ...rest.slice(1)] };
+  }
+
+  if (cmd === 'node') {
+    if (rest.length === 0) {
+      throw new Error('Node build command must specify a script file.');
+    }
+    const cleanEntry = rest[0].replace(/^\/home\/container\//, '');
+    const entryAbs = resolveConfinedPath(serverDir, cleanEntry);
+    return { executable: 'node', args: [entryAbs, ...rest.slice(1)] };
+  }
+
+  throw new Error('Unsupported build command. Use "npm run <script>", "npx <tool>", or "node <script>".');
 }
 
 export function parseSafeStartupInvocation(
@@ -307,7 +368,18 @@ export function parseSafeStartupInvocation(
     throw new Error('Allowed npm startup commands are "npm start" or "npm run <script>".');
   }
 
-  throw new Error(`Unsupported startup executable "${tokens[0]}". Use "node" or "npm" for Node.js, or "static-serve" for Static Web.`);
+  if (cmd === 'npx') {
+    const binName = rest[0] || '';
+    if (!/^[a-zA-Z0-9@._/-]+$/.test(binName)) {
+      throw new Error('Invalid binary name in npx startup command.');
+    }
+    return {
+      executable: 'npx',
+      args: ['--no-install', binName, ...rest.slice(1)],
+    };
+  }
+
+  throw new Error(`Unsupported startup executable "${tokens[0]}". Use "node", "npm", or "npx" for Node.js, or "static-serve" for Static Web.`);
 }
 
 export function validateGitAddress(raw: string): string | null {
@@ -333,4 +405,11 @@ export function validateGitAddress(raw: string): string | null {
     return null;
   }
   return parsed.toString();
+}
+
+export function isValidGitBranch(branch: string): boolean {
+  const trimmed = branch.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('-')) return false;
+  return /^[a-zA-Z0-9._/-]{1,120}$/.test(trimmed);
 }

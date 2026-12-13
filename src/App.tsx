@@ -290,7 +290,7 @@ export default function App() {
                       : 'text-neutral-400 hover:text-neutral-200'
                   }`}
                 >
-                  Subdomains
+                  Domains
                 </button>
               </div>
             </div>
@@ -299,15 +299,19 @@ export default function App() {
               <ServerConsole
                 server={activeServer}
                 onRefreshServer={loadServers}
+              />
+            )}
+            {serverTab === 'files' && <FileExplorer uuid={activeServer.uuid} />}
+            {serverTab === 'startup' && (
+              <ServerStartup
+                server={activeServer}
+                onUpdated={loadServers}
+                onOpenConsole={() => setServerTab('console')}
                 onDeleted={() => {
                   setSelectedUuid(null);
                   loadServers();
                 }}
               />
-            )}
-            {serverTab === 'files' && <FileExplorer uuid={activeServer.uuid} />}
-            {serverTab === 'startup' && (
-              <ServerStartup server={activeServer} onUpdated={loadServers} />
             )}
             {serverTab === 'domains' && (
               <DomainManager uuid={activeServer.uuid} allocations={activeServer.allocations} />

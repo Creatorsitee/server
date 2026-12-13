@@ -8,6 +8,7 @@ import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import {
   encryptSecret,
+  findReservedSubdomainLabel,
   hashPassword,
   isTextEditableFile,
   parseAllocation,
@@ -17,6 +18,7 @@ import {
 } from './server/core.ts';
 import {
   bootPersistedServers,
+  clearServerLogs,
   deleteServerWorkspace,
   getRuntimeSnapshot,
   getServerDir,
@@ -24,6 +26,7 @@ import {
   restartServerRuntime,
   startServerRuntime,
   stopServerRuntime,
+  subscribeServerEvents,
 } from './server/hosting.ts';
 import {
   archiveServerEntries,
@@ -67,7 +70,9 @@ import {
   DOCKER_IMAGES,
   getDefaultStartupConfig,
   isValidEnvKey,
+  isValidGitBranch,
   normalizeServerStartup,
+  parseSafeBuildInvocation,
   parseSafeStartupInvocation,
   resolveStartupCommand,
   validateGitAddress,
@@ -552,6 +557,7 @@ async function startApplication(): Promise<void> {
         startup,
         resolvedStartupCommand,
         isRunning: runtime.isRunning,
+        phase: runtime.phase,
         uptimeSeconds: runtime.uptimeSeconds,
         fileCount: runtime.fileCount,
         totalBytes: runtime.totalBytes,
@@ -631,6 +637,59 @@ async function startApplication(): Promise<void> {
         domainCount,
       },
     });
+  });
+
+  app.get('/api/servers/:uuid/logs/stream', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authRes = getAuthorizedServer(req, String(req.params.uuid));
+    if ('error' in authRes) {
+      res.status(authRes.errorStatus).json({ error: authRes.error });
+      return;
+    }
+
+    const uuid = authRes.server.uuid;
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const snapshot = getRuntimeSnapshot(uuid);
+    writeEvent({
+      type: 'snapshot',
+      logs: snapshot.logs,
+      isRunning: snapshot.isRunning,
+      phase: snapshot.phase,
+    });
+
+    const unsubscribe = subscribeServerEvents(uuid, (event) => {
+      writeEvent(event);
+    });
+
+    const keepAlive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': ping\n\n');
+      }
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/servers/:uuid/logs/clear', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authRes = getAuthorizedServer(req, String(req.params.uuid));
+    if ('error' in authRes) {
+      res.status(authRes.errorStatus).json({ error: authRes.error });
+      return;
+    }
+    clearServerLogs(authRes.server.uuid);
+    res.json({ ok: true });
   });
 
   // --- Pterodactyl-style Server Startup Configuration ---
@@ -720,6 +779,11 @@ async function startApplication(): Promise<void> {
       nextVariables.GIT_ADDRESS = checkedGit;
     }
 
+    if (nextVariables.BRANCH && !isValidGitBranch(nextVariables.BRANCH)) {
+      res.status(422).json({ error: 'BRANCH contains invalid characters.' });
+      return;
+    }
+
     if (nextVariables.NODE_ENV && nextVariables.NODE_ENV !== 'production' && nextVariables.NODE_ENV !== 'development') {
       nextVariables.NODE_ENV = 'production';
     }
@@ -739,6 +803,9 @@ async function startApplication(): Promise<void> {
 
     try {
       parseSafeStartupInvocation(resolvedCommand, nextRuntime, serverDir);
+      if (nextRuntime === 'node' && nextVariables.BUILD_COMMAND) {
+        parseSafeBuildInvocation(nextVariables.BUILD_COMMAND, serverDir);
+      }
     } catch (err) {
       res.status(422).json({
         error: err instanceof Error ? err.message : 'Invalid startup command.',
@@ -775,7 +842,7 @@ async function startApplication(): Promise<void> {
     const shouldRestart = Boolean(req.body?.restart);
     if (shouldRestart) {
       try {
-        await restartServerRuntime(target);
+        await restartServerRuntime(target, { backgroundHooks: true });
         target.status = 'running';
       } catch (err) {
         writeDb(db);
@@ -811,13 +878,13 @@ async function startApplication(): Promise<void> {
 
     try {
       if (action === 'start') {
-        await startServerRuntime(target);
+        await startServerRuntime(target, { backgroundHooks: true });
         target.status = 'running';
       } else if (action === 'stop') {
         await stopServerRuntime(target.uuid);
         target.status = 'stopped';
       } else if (action === 'restart') {
-        await restartServerRuntime(target);
+        await restartServerRuntime(target, { backgroundHooks: true });
         target.status = 'running';
       } else {
         res.status(422).json({ error: 'Invalid power action.' });
@@ -852,7 +919,13 @@ async function startApplication(): Promise<void> {
 
     for (const dom of attachedDomains) {
       if (auth) {
-        await deleteCloudflareRecord(dom.zone_id, dom.cf_record_id, auth).catch(() => {});
+        await deleteCloudflareRecord(
+          dom.zone_id,
+          dom.cf_record_id,
+          auth,
+          dom.domain,
+          db.cf_config.tunnel_cname
+        ).catch(() => {});
       }
       await syncTunnelIngressRemove(dom.domain, remainingDomains, db.cf_config, auth).catch(() => {});
     }
@@ -1281,6 +1354,14 @@ async function startApplication(): Promise<void> {
       return;
     }
 
+    const reservedLabel = findReservedSubdomainLabel(chosenSub);
+    if (reservedLabel) {
+      res.status(422).json({
+        error: `Subdomain "${reservedLabel}" termasuk nama terlarang/sistem (api, admin, panel, hosting, bypass, dll) dan tidak dapat digunakan.`,
+      });
+      return;
+    }
+
     const domain = validateDomainHostname(`${chosenSub}.${chosenRoot}`);
     if (!domain) {
       res.status(422).json({ error: 'Kombinasi subdomain dan domain root tidak valid.' });
@@ -1293,8 +1374,8 @@ async function startApplication(): Promise<void> {
       return;
     }
 
-    if (db.domains.some((d) => d.domain === domain)) {
-      res.status(409).json({ error: `Subdomain ${domain} sudah dipakai oleh server lain.` });
+    if (db.domains.some((d) => d.domain.toLowerCase() === domain.toLowerCase())) {
+      res.status(409).json({ error: `Subdomain ${domain} sudah dipakai oleh server lain dan tidak dapat digunakan hingga pemiliknya menghapusnya.` });
       return;
     }
 
@@ -1334,7 +1415,8 @@ async function startApplication(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Cloudflare DNS record creation failed.';
       console.error(`[webdomains] createCloudflareCname error for ${domain}:`, msg);
-      res.status(422).json({ error: msg });
+      const isConflict = /sudah memiliki DNS record|sudah terdaftar/i.test(msg);
+      res.status(isConflict ? 409 : 422).json({ error: msg });
       return;
     }
 
@@ -1362,7 +1444,13 @@ async function startApplication(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to update tunnel config.';
       console.error(`[webdomains] syncTunnelIngressAdd error for ${domain}:`, msg);
-      await deleteCloudflareRecord(newRecord.zone_id, newRecord.cf_record_id, auth).catch(() => {});
+      await deleteCloudflareRecord(
+        newRecord.zone_id,
+        newRecord.cf_record_id,
+        auth,
+        newRecord.domain,
+        cf.tunnel_cname
+      ).catch(() => {});
       res.status(500).json({ error: msg });
       return;
     }
@@ -1402,7 +1490,13 @@ async function startApplication(): Promise<void> {
     }
 
     if (auth) {
-      await deleteCloudflareRecord(target.zone_id, target.cf_record_id, auth).catch(() => {});
+      await deleteCloudflareRecord(
+        target.zone_id,
+        target.cf_record_id,
+        auth,
+        target.domain,
+        db.cf_config.tunnel_cname
+      ).catch(() => {});
     }
     await syncTunnelIngressRemove(target.domain, remaining, db.cf_config, auth).catch(() => {});
 

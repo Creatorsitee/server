@@ -136,7 +136,7 @@ export default function ServerList({
                     </div>
 
                     <div>
-                      <p className="text-xs font-semibold text-neutral-500 uppercase">Subdomains</p>
+                      <p className="text-xs font-semibold text-neutral-500 uppercase">Domains</p>
                       <p className="font-mono text-xs sm:text-sm tabular-nums text-neutral-300 mt-1">
                         {srv.domainCount ?? 0}
                       </p>
@@ -164,6 +164,9 @@ export default function ServerList({
           role="dialog"
           aria-modal="true"
           aria-labelledby="create-server-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !creating) setIsCreateOpen(false);
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         >
           <div className="bg-neutral-800 border border-neutral-700 rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
@@ -175,13 +178,13 @@ export default function ServerList({
                 type="button"
                 aria-label="Close create server modal"
                 onClick={() => setIsCreateOpen(false)}
-                className="text-neutral-400 hover:text-white transition"
+                className="text-neutral-400 hover:text-white transition p-1"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleCreate} className="p-6 space-y-4">
+            <form onSubmit={handleCreate} className="p-5 sm:p-6 space-y-4">
               {error && (
                 <div role="alert" className="p-3 bg-red-900/50 border border-red-500 text-red-200 rounded text-sm">
                   {error}
@@ -198,7 +201,7 @@ export default function ServerList({
                   placeholder="e.g. Company Landing Page"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-neutral-200 focus:outline-none focus:border-blue-500"
+                  className="w-full min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-sm text-neutral-200 focus:outline-none focus:border-blue-500"
                   required
                 />
               </div>
@@ -211,30 +214,20 @@ export default function ServerList({
                   id="server-runtime-select"
                   value={runtime}
                   onChange={(e) => setRuntime(e.target.value as 'static' | 'node')}
-                  className="w-full bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-neutral-200 focus:outline-none focus:border-blue-500"
+                  className="w-full min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-sm text-neutral-200 focus:outline-none focus:border-blue-500"
                 >
-                  <option value="static">Static Web Hosting (HTML / CSS / JS)</option>
-                  <option value="node">Node.js Web Application (Default: index.js)</option>
+                  <option value="static">Static Web Hosting</option>
+                  <option value="node">Node.js Web Application</option>
                 </select>
-                <p className="text-xs text-neutral-500 mt-1.5">
-                  Perintah startup dan file utama dapat diubah kapan saja melalui menu Startup.
-                </p>
               </div>
 
-              <div className="pt-2 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsCreateOpen(false)}
-                  className="px-4 py-2 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded font-medium text-sm"
-                >
-                  Cancel
-                </button>
+              <div className="pt-2 flex justify-end">
                 <button
                   type="submit"
                   disabled={creating}
-                  className="px-6 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition disabled:opacity-50"
+                  className="w-full sm:w-auto min-h-[42px] px-6 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition disabled:opacity-50"
                 >
-                  {creating ? 'Provisioning...' : 'Provision Server'}
+                  {creating ? 'Creating...' : 'Create Server'}
                 </button>
               </div>
             </form>

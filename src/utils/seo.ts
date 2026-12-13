@@ -33,7 +33,7 @@ export function resolvePageSeo(ctx: SeoContext): PageSeoMeta {
         : ctx.serverTab === 'startup'
         ? 'Startup'
         : ctx.serverTab === 'domains'
-        ? 'Subdomains'
+        ? 'Domains'
         : 'Console';
     return {
       title: `${ctx.serverName} · ${tabLabel} – cmnty`,

@@ -1,16 +1,27 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { getMimeType, resolveConfinedPath } from './core.ts';
 import {
   isValidEnvKey,
+  isValidGitBranch,
   normalizeServerStartup,
+  parseSafeBuildInvocation,
   parseSafeStartupInvocation,
   resolveStartupCommand,
   validateGitAddress,
 } from './startup.ts';
 import { readDb, SERVERS_ROOT, writeDb, type VpsServerRecord } from './store.ts';
+
+export type RuntimePhase =
+  | 'stopped'
+  | 'installing'
+  | 'building'
+  | 'starting'
+  | 'running'
+  | 'crashed';
 
 interface RunningInstance {
   uuid: string;
@@ -18,63 +29,299 @@ interface RunningInstance {
   runtime: 'static' | 'node';
   httpServer?: http.Server;
   child?: ChildProcess;
+  hookChild?: ChildProcess;
+  aborted?: boolean;
   startedAt: number;
-  logs: string[];
 }
 
-const instances = new Map<string, RunningInstance>();
+export type ServerStreamEvent =
+  | { type: 'log'; line: string }
+  | { type: 'status'; isRunning: boolean; phase: RuntimePhase }
+  | { type: 'clear' };
 
-function appendLog(uuid: string, line: string): void {
-  const entry = instances.get(uuid);
-  if (!entry) return;
-  const ts = new Date().toISOString().slice(11, 19);
-  entry.logs.push(`[${ts}] ${line}`);
-  if (entry.logs.length > 200) {
-    entry.logs.splice(0, entry.logs.length - 200);
+const MAX_LOG_LINES = 500;
+const instances = new Map<string, RunningInstance>();
+const serverLogs = new Map<string, string[]>();
+const serverPhases = new Map<string, RuntimePhase>();
+const streamSubscribers = new Map<string, Set<(event: ServerStreamEvent) => void>>();
+const activeBootPromises = new Map<string, Promise<void>>();
+
+function notifySubscribers(uuid: string, event: ServerStreamEvent): void {
+  const subs = streamSubscribers.get(uuid);
+  if (!subs || subs.size === 0) return;
+  for (const listener of subs) {
+    try {
+      listener(event);
+    } catch {
+      // ignore subscriber failure
+    }
   }
+}
+
+export function appendLog(uuid: string, line: string): void {
+  const ts = new Date().toISOString().slice(11, 19);
+  const formatted = `[${ts}] ${line}`;
+  let buffer = serverLogs.get(uuid);
+  if (!buffer) {
+    buffer = [];
+    serverLogs.set(uuid, buffer);
+  }
+  buffer.push(formatted);
+  if (buffer.length > MAX_LOG_LINES) {
+    buffer.splice(0, buffer.length - MAX_LOG_LINES);
+  }
+  notifySubscribers(uuid, { type: 'log', line: formatted });
+}
+
+function setPhase(uuid: string, phase: RuntimePhase): void {
+  serverPhases.set(uuid, phase);
+  notifySubscribers(uuid, {
+    type: 'status',
+    isRunning: instances.has(uuid),
+    phase,
+  });
+}
+
+export function clearServerLogs(uuid: string): void {
+  serverLogs.set(uuid, []);
+  notifySubscribers(uuid, { type: 'clear' });
+}
+
+export function subscribeServerEvents(
+  uuid: string,
+  listener: (event: ServerStreamEvent) => void
+): () => void {
+  let subs = streamSubscribers.get(uuid);
+  if (!subs) {
+    subs = new Set();
+    streamSubscribers.set(uuid, subs);
+  }
+  subs.add(listener);
+  return () => {
+    const current = streamSubscribers.get(uuid);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      streamSubscribers.delete(uuid);
+    }
+  };
 }
 
 export function getServerDir(uuid: string): string {
   return resolveConfinedPath(SERVERS_ROOT, uuid);
 }
 
+function killChildGracefully(child: ChildProcess | undefined): Promise<void> {
+  if (!child || child.killed) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish();
+    }, 1500);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      finish();
+    });
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      clearTimeout(timer);
+      finish();
+    }
+  });
+}
+
 function runHookCommand(
-  uuid: string,
+  instance: RunningInstance,
+  tag: 'setup' | 'install' | 'build',
   command: string,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    appendLog(uuid, `container@cmnty~ ${command} ${args.join(' ')}`);
+    if (instance.aborted) {
+      reject(new Error('Startup aborted.'));
+      return;
+    }
+
+    appendLog(instance.uuid, `[${tag}] Running: ${command} ${args.join(' ')}`);
     const proc = spawn(command, args, {
       cwd,
       env,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    instance.hookChild = proc;
+
+    let stdoutRemainder = '';
+    let stderrRemainder = '';
+
+    const flushLines = (chunk: string, isStderr: boolean) => {
+      const combined = (isStderr ? stderrRemainder : stdoutRemainder) + chunk;
+      const lines = combined.split(/\r?\n/);
+      const tail = lines.pop() ?? '';
+      if (isStderr) {
+        stderrRemainder = tail;
+      } else {
+        stdoutRemainder = tail;
+      }
+      for (const line of lines) {
+        if (line.trim()) {
+          appendLog(instance.uuid, `[${tag}] ${line}`);
+        }
+      }
+    };
 
     proc.stdout?.on('data', (chunk: Buffer) => {
-      for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-        appendLog(uuid, line);
-      }
+      flushLines(chunk.toString('utf8'), false);
     });
 
     proc.stderr?.on('data', (chunk: Buffer) => {
-      for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-        appendLog(uuid, line);
-      }
+      flushLines(chunk.toString('utf8'), true);
     });
 
-    proc.on('error', (err) => reject(err));
+    proc.on('error', (err) => {
+      instance.hookChild = undefined;
+      reject(err);
+    });
+
     proc.on('exit', (code) => {
-      if (code === 0) {
+      instance.hookChild = undefined;
+      if (stdoutRemainder.trim()) appendLog(instance.uuid, `[${tag}] ${stdoutRemainder}`);
+      if (stderrRemainder.trim()) appendLog(instance.uuid, `[${tag}] ${stderrRemainder}`);
+      if (instance.aborted) {
+        reject(new Error('Process stopped during deployment.'));
+      } else if (code === 0) {
+        appendLog(instance.uuid, `[${tag}] Completed successfully.`);
         resolve();
       } else {
-        reject(new Error(`${command} exited with status code ${code ?? 'unknown'}.`));
+        reject(new Error(`${command} ${args[0] || ''} exited with code ${code ?? 'unknown'}.`));
       }
     });
   });
+}
+
+function replaceWorkspaceWithClone(stagingDir: string, serverDir: string): void {
+  const existingEntries = fs.readdirSync(serverDir);
+  const clonedEntries = new Set(fs.readdirSync(stagingDir));
+
+  for (const entry of existingEntries) {
+    // Keep user-created .env* files unless the cloned repository provides its own
+    if (entry.startsWith('.env') && !clonedEntries.has(entry)) {
+      continue;
+    }
+    fs.rmSync(path.join(serverDir, entry), { recursive: true, force: true });
+  }
+
+  for (const entry of fs.readdirSync(stagingDir)) {
+    const src = path.join(stagingDir, entry);
+    const dst = path.join(serverDir, entry);
+    fs.cpSync(src, dst, { recursive: true, force: true });
+  }
+}
+
+async function syncGitRepository(
+  instance: RunningInstance,
+  serverDir: string,
+  variables: Record<string, string>,
+  baseEnv: NodeJS.ProcessEnv
+): Promise<void> {
+  const userUpload = variables.USER_UPLOAD === '1';
+  const autoUpdate = variables.AUTO_UPDATE === '1';
+  const rawGitUrl = (variables.GIT_ADDRESS || '').trim();
+  const rawBranch = (variables.BRANCH || '').trim();
+  const gitDir = path.join(serverDir, '.git');
+  const hasGitDir = fs.existsSync(gitDir);
+
+  if (userUpload) {
+    if (autoUpdate || rawGitUrl) {
+      appendLog(instance.uuid, '[setup] USER_UPLOAD=1 active — skipping Git sync.');
+    }
+    return;
+  }
+
+  const validGitUrl = rawGitUrl ? validateGitAddress(rawGitUrl) : '';
+  if (rawGitUrl && validGitUrl === null) {
+    throw new Error('GIT_ADDRESS must be a valid public HTTPS repository URL.');
+  }
+
+  if (rawBranch && !isValidGitBranch(rawBranch)) {
+    throw new Error('BRANCH contains invalid characters.');
+  }
+
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    GIT_TERMINAL_PROMPT: '0',
+  };
+
+  if (hasGitDir) {
+    if (!autoUpdate) return;
+    setPhase(instance.uuid, 'installing');
+
+    if (validGitUrl) {
+      let currentOrigin = '';
+      try {
+        currentOrigin = execFileSync('git', ['remote', 'get-url', 'origin'], {
+          cwd: serverDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      } catch {
+        currentOrigin = '';
+      }
+      if (!currentOrigin) {
+        await runHookCommand(instance, 'setup', 'git', ['remote', 'add', 'origin', validGitUrl], serverDir, gitEnv);
+      } else if (currentOrigin !== validGitUrl) {
+        await runHookCommand(instance, 'setup', 'git', ['remote', 'set-url', 'origin', validGitUrl], serverDir, gitEnv);
+      }
+    }
+
+    if (rawBranch) {
+      await runHookCommand(instance, 'setup', 'git', ['fetch', '--prune', 'origin', rawBranch], serverDir, gitEnv);
+      await runHookCommand(
+        instance,
+        'setup',
+        'git',
+        ['checkout', '-B', rawBranch, `origin/${rawBranch}`],
+        serverDir,
+        gitEnv
+      );
+      await runHookCommand(instance, 'setup', 'git', ['pull', '--ff-only', 'origin', rawBranch], serverDir, gitEnv);
+    } else {
+      await runHookCommand(instance, 'setup', 'git', ['pull', '--ff-only'], serverDir, gitEnv);
+    }
+    return;
+  }
+
+  if (!validGitUrl) {
+    return;
+  }
+
+  setPhase(instance.uuid, 'installing');
+  const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cmnty-git-'));
+  try {
+    const cloneArgs = ['clone', '--depth', '1'];
+    if (rawBranch) {
+      cloneArgs.push('-b', rawBranch);
+    }
+    cloneArgs.push(validGitUrl, stagingDir);
+    await runHookCommand(instance, 'setup', 'git', cloneArgs, serverDir, gitEnv);
+    replaceWorkspaceWithClone(stagingDir, serverDir);
+    appendLog(instance.uuid, '[setup] Repository files synced to workspace.');
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
 }
 
 export function provisionServerWorkspace(
@@ -153,7 +400,10 @@ server.listen(port, host, () => {
   }
 }
 
-export async function startServerRuntime(server: VpsServerRecord): Promise<void> {
+export async function startServerRuntime(
+  server: VpsServerRecord,
+  options: { backgroundHooks?: boolean } = {}
+): Promise<void> {
   if (instances.has(server.uuid)) {
     return;
   }
@@ -172,102 +422,19 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
     primaryAlloc.port
   );
   const invocation = parseSafeStartupInvocation(resolvedCommand, server.runtime, serverDir);
+  const buildInvocation =
+    server.runtime === 'node' && startup.variables.BUILD_COMMAND
+      ? parseSafeBuildInvocation(startup.variables.BUILD_COMMAND, serverDir)
+      : null;
 
   const instance: RunningInstance = {
     uuid: server.uuid,
     port: primaryAlloc.port,
     runtime: server.runtime,
     startedAt: Date.now(),
-    logs: [],
   };
   instances.set(server.uuid, instance);
 
-  if (server.runtime === 'static') {
-    const mainHtml = invocation.resolvedEntryFile || startup.variables.MAIN_FILE || 'index.html';
-    const isSpa = startup.dockerImage.endsWith(':spa');
-    const fallbackFile = (startup.variables.FALLBACK_FILE || (isSpa ? mainHtml : '404.html')).trim();
-    const cacheControl = (startup.variables.CACHE_CONTROL || 'no-cache').trim() || 'no-cache';
-
-    const httpServer = http.createServer((req, res) => {
-      const urlPath = (req.url || '/').split('?')[0];
-      let decoded = '/';
-      try {
-        decoded = decodeURIComponent(urlPath);
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'text/plain' });
-        res.end('Bad Request');
-        return;
-      }
-
-      let targetPath: string;
-      try {
-        const rel = decoded === '/' ? mainHtml : decoded.replace(/^\/+/, '');
-        targetPath = resolveConfinedPath(serverDir, rel);
-      } catch {
-        res.writeHead(403, { 'Content-Type': 'text/plain' });
-        res.end('Forbidden');
-        return;
-      }
-
-      if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
-        targetPath = path.join(targetPath, mainHtml);
-      }
-
-      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
-        let fallbackPath: string | null = null;
-        try {
-          fallbackPath = fallbackFile ? resolveConfinedPath(serverDir, fallbackFile) : null;
-        } catch {
-          fallbackPath = null;
-        }
-
-        if (isSpa && fallbackPath && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
-          res.writeHead(200, {
-            'Content-Type': getMimeType(fallbackPath),
-            'Cache-Control': cacheControl,
-          });
-          fs.createReadStream(fallbackPath).pipe(res);
-          appendLog(server.uuid, `${req.method || 'GET'} ${decoded} -> 200 (SPA fallback)`);
-          return;
-        }
-
-        if (fallbackPath && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
-          res.writeHead(404, { 'Content-Type': getMimeType(fallbackPath) });
-          fs.createReadStream(fallbackPath).pipe(res);
-        } else {
-          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('404 Not Found');
-        }
-        appendLog(server.uuid, `${req.method || 'GET'} ${decoded} -> 404`);
-        return;
-      }
-
-      const mime = getMimeType(targetPath);
-      res.writeHead(200, {
-        'Content-Type': mime,
-        'Cache-Control': cacheControl,
-      });
-      fs.createReadStream(targetPath).pipe(res);
-      appendLog(server.uuid, `${req.method || 'GET'} ${decoded} -> 200`);
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      httpServer.once('error', (err) => {
-        appendLog(server.uuid, `Bind error on ${primaryAlloc.ip}:${primaryAlloc.port}: ${err.message}`);
-        instances.delete(server.uuid);
-        reject(err);
-      });
-      httpServer.listen(primaryAlloc.port, primaryAlloc.ip, () => {
-        instance.httpServer = httpServer;
-        appendLog(server.uuid, `container@cmnty~ ${resolvedCommand}`);
-        appendLog(server.uuid, `Static web server listening on http://${primaryAlloc.ip}:${primaryAlloc.port}`);
-        resolve();
-      });
-    });
-    return;
-  }
-
-  // Node.js runtime startup sequence (Pterodactyl style)
   const safeCustomEnv: Record<string, string> = {};
   if (startup.customEnv) {
     for (const [k, v] of Object.entries(startup.customEnv)) {
@@ -281,6 +448,7 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
     ...safeCustomEnv,
     PORT: String(primaryAlloc.port),
     HOST: primaryAlloc.ip,
+    HOSTNAME: primaryAlloc.ip,
     SERVER_PORT: String(primaryAlloc.port),
     SERVER_IP: primaryAlloc.ip,
     NODE_ENV: startup.variables.NODE_ENV === 'development' ? 'development' : 'production',
@@ -288,91 +456,268 @@ export async function startServerRuntime(server: VpsServerRecord): Promise<void>
     PATH: process.env.PATH || '',
   };
 
-  try {
-    // Optional Pterodactyl Auto-Update git pull hook
-    if (startup.variables.AUTO_UPDATE === '1') {
-      const gitDir = path.join(serverDir, '.git');
-      if (fs.existsSync(gitDir)) {
-        await runHookCommand(server.uuid, 'git', ['pull'], serverDir, childEnv);
-      } else if (startup.variables.GIT_ADDRESS) {
-        const validGitUrl = validateGitAddress(startup.variables.GIT_ADDRESS);
-        if (validGitUrl && fs.readdirSync(serverDir).length === 0) {
-          const cloneArgs = ['clone'];
-          if (startup.variables.BRANCH && /^[a-zA-Z0-9._/-]+$/.test(startup.variables.BRANCH)) {
-            cloneArgs.push('-b', startup.variables.BRANCH);
+  const hasGitDir = fs.existsSync(path.join(serverDir, '.git'));
+  const hasPendingGitSync =
+    startup.variables.USER_UPLOAD !== '1' &&
+    ((!hasGitDir && Boolean((startup.variables.GIT_ADDRESS || '').trim())) ||
+      (hasGitDir && startup.variables.AUTO_UPDATE === '1'));
+
+  if (server.runtime === 'static') {
+    const mainHtml = invocation.resolvedEntryFile || startup.variables.MAIN_FILE || 'index.html';
+    const isSpa = startup.dockerImage.endsWith(':spa');
+    const fallbackFile = (startup.variables.FALLBACK_FILE || (isSpa ? mainHtml : '404.html')).trim();
+    const cacheControl = (startup.variables.CACHE_CONTROL || 'no-cache').trim() || 'no-cache';
+
+    const startStaticPipeline = async () => {
+      try {
+        await syncGitRepository(instance, serverDir, startup.variables, childEnv);
+        if (instance.aborted) {
+          throw new Error('Startup aborted.');
+        }
+
+        setPhase(server.uuid, 'starting');
+        appendLog(server.uuid, `[start] Launching static web server (${resolvedCommand})`);
+
+        const httpServer = http.createServer((req, res) => {
+          const urlPath = (req.url || '/').split('?')[0];
+          let decoded = '/';
+          try {
+            decoded = decodeURIComponent(urlPath);
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            res.end('Bad Request');
+            return;
           }
-          cloneArgs.push(validGitUrl, '.');
-          await runHookCommand(server.uuid, 'git', cloneArgs, serverDir, childEnv);
+
+          let targetPath: string;
+          try {
+            const rel = decoded === '/' ? mainHtml : decoded.replace(/^\/+/, '');
+            targetPath = resolveConfinedPath(serverDir, rel);
+          } catch {
+            res.writeHead(403, { 'Content-Type': 'text/plain' });
+            res.end('Forbidden');
+            return;
+          }
+
+          if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+            targetPath = path.join(targetPath, mainHtml);
+          }
+
+          if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+            let fallbackPath: string | null = null;
+            try {
+              fallbackPath = fallbackFile ? resolveConfinedPath(serverDir, fallbackFile) : null;
+            } catch {
+              fallbackPath = null;
+            }
+
+            if (isSpa && fallbackPath && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
+              res.writeHead(200, {
+                'Content-Type': getMimeType(fallbackPath),
+                'Cache-Control': cacheControl,
+              });
+              fs.createReadStream(fallbackPath).pipe(res);
+              appendLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 200 (SPA fallback)`);
+              return;
+            }
+
+            if (fallbackPath && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
+              res.writeHead(404, { 'Content-Type': getMimeType(fallbackPath) });
+              fs.createReadStream(fallbackPath).pipe(res);
+            } else {
+              res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+              res.end('404 Not Found');
+            }
+            appendLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 404`);
+            return;
+          }
+
+          const mime = getMimeType(targetPath);
+          res.writeHead(200, {
+            'Content-Type': mime,
+            'Cache-Control': cacheControl,
+          });
+          fs.createReadStream(targetPath).pipe(res);
+          appendLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 200`);
+        });
+
+        await new Promise<void>((resolve, reject) => {
+          httpServer.once('error', (err) => {
+            appendLog(server.uuid, `[error] Bind error on ${primaryAlloc.ip}:${primaryAlloc.port}: ${err.message}`);
+            instances.delete(server.uuid);
+            setPhase(server.uuid, 'crashed');
+            reject(err);
+          });
+          httpServer.listen(primaryAlloc.port, primaryAlloc.ip, () => {
+            instance.httpServer = httpServer;
+            appendLog(server.uuid, `[ready] Static web server live on http://${primaryAlloc.ip}:${primaryAlloc.port}`);
+            setPhase(server.uuid, 'running');
+            resolve();
+          });
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Static startup failed.';
+        appendLog(server.uuid, `[error] ${msg}`);
+        instances.delete(server.uuid);
+        setPhase(server.uuid, instance.aborted ? 'stopped' : 'crashed');
+        const db = readDb();
+        const target = db.servers.find((s) => s.uuid === server.uuid);
+        if (target && target.status === 'running') {
+          target.status = 'stopped';
+          writeDb(db);
+        }
+        throw err;
+      }
+    };
+
+    if (options.backgroundHooks && hasPendingGitSync) {
+      setPhase(server.uuid, 'installing');
+      appendLog(server.uuid, '[setup] Preparing Git sync for static site...');
+      const p = startStaticPipeline()
+        .catch(() => {})
+        .finally(() => {
+          activeBootPromises.delete(server.uuid);
+        });
+      activeBootPromises.set(server.uuid, p);
+      return;
+    }
+
+    await startStaticPipeline();
+    return;
+  }
+
+  // Node.js / Full-stack runtime startup sequence
+  const hasHooks =
+    hasPendingGitSync ||
+    startup.variables.AUTO_INSTALL === '1' ||
+    Boolean(buildInvocation);
+
+  const runDeploymentPipeline = async () => {
+    try {
+      await syncGitRepository(instance, serverDir, startup.variables, childEnv);
+
+      if (startup.variables.AUTO_INSTALL === '1' && fs.existsSync(path.join(serverDir, 'package.json'))) {
+        setPhase(server.uuid, 'installing');
+        const installEnv: NodeJS.ProcessEnv = {
+          ...childEnv,
+          NODE_ENV: 'development',
+        };
+        await runHookCommand(
+          instance,
+          'install',
+          'npm',
+          ['install', '--include=dev', '--no-audit', '--no-fund'],
+          serverDir,
+          installEnv
+        );
+      }
+
+      if (buildInvocation) {
+        setPhase(server.uuid, 'building');
+        const buildCmd =
+          buildInvocation.executable === 'node' ? process.execPath : buildInvocation.executable;
+        await runHookCommand(instance, 'build', buildCmd, buildInvocation.args, serverDir, childEnv);
+      }
+
+      if (instance.aborted) {
+        throw new Error('Startup aborted.');
+      }
+
+      if (invocation.executable === 'node' && invocation.resolvedEntryFile) {
+        const entryAbs = resolveConfinedPath(serverDir, invocation.resolvedEntryFile);
+        if (!fs.existsSync(entryAbs)) {
+          throw new Error(`Entry file "${invocation.resolvedEntryFile}" not found in server directory.`);
         }
       }
-    }
 
-    // Optional Pterodactyl Auto-Install npm dependencies hook
-    if (startup.variables.AUTO_INSTALL === '1' && fs.existsSync(path.join(serverDir, 'package.json'))) {
-      await runHookCommand(
+      setPhase(server.uuid, 'starting');
+      appendLog(server.uuid, `[start] Launching application: ${resolvedCommand}`);
+
+      const spawnCmd =
+        invocation.executable === 'node' ? process.execPath : invocation.executable;
+      const child = spawn(spawnCmd, invocation.args, {
+        cwd: serverDir,
+        env: childEnv,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      instance.child = child;
+      appendLog(
         server.uuid,
-        'npm',
-        ['install', '--omit=dev', '--no-audit', '--no-fund'],
-        serverDir,
-        childEnv
+        `[ready] Process started (PID ${child.pid ?? 'unknown'}) on ${primaryAlloc.ip}:${primaryAlloc.port}`
       );
-    }
-  } catch (err) {
-    instances.delete(server.uuid);
-    throw err;
-  }
+      setPhase(server.uuid, 'running');
 
-  if (invocation.executable === 'node' && invocation.resolvedEntryFile) {
-    const entryAbs = resolveConfinedPath(serverDir, invocation.resolvedEntryFile);
-    if (!fs.existsSync(entryAbs)) {
+      child.stdout?.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+          if (line.length > 0) appendLog(server.uuid, line);
+        }
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+          if (line.length > 0) appendLog(server.uuid, `[stderr] ${line}`);
+        }
+      });
+      child.on('error', (err) => {
+        appendLog(server.uuid, `[error] Process failed to start: ${err.message}`);
+        instances.delete(server.uuid);
+        setPhase(server.uuid, 'crashed');
+      });
+      child.on('exit', (code, signal) => {
+        const wasAborted = instance.aborted;
+        appendLog(
+          server.uuid,
+          `[exit] Process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`
+        );
+        instances.delete(server.uuid);
+        setPhase(server.uuid, wasAborted || code === 0 ? 'stopped' : 'crashed');
+        const db = readDb();
+        const target = db.servers.find((s) => s.uuid === server.uuid);
+        if (target && target.status === 'running') {
+          target.status = 'stopped';
+          writeDb(db);
+        }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Deployment startup failed.';
+      appendLog(server.uuid, `[error] ${msg}`);
       instances.delete(server.uuid);
-      throw new Error(`Entry file "${invocation.resolvedEntryFile}" not found in server directory.`);
+      setPhase(server.uuid, instance.aborted ? 'stopped' : 'crashed');
+      const db = readDb();
+      const target = db.servers.find((s) => s.uuid === server.uuid);
+      if (target && target.status === 'running') {
+        target.status = 'stopped';
+        writeDb(db);
+      }
+      throw err;
     }
+  };
+
+  if (options.backgroundHooks && hasHooks) {
+    setPhase(server.uuid, 'installing');
+    appendLog(server.uuid, `[setup] Preparing deployment pipeline...`);
+    const p = runDeploymentPipeline()
+      .catch(() => {
+        // Error already logged to console stream and status updated
+      })
+      .finally(() => {
+        activeBootPromises.delete(server.uuid);
+      });
+    activeBootPromises.set(server.uuid, p);
+    return;
   }
 
-  appendLog(server.uuid, `Image: ${startup.dockerImage}`);
-  appendLog(server.uuid, `container@cmnty~ ${resolvedCommand}`);
-
-  const spawnCmd = invocation.executable === 'node' ? process.execPath : 'npm';
-  const child = spawn(spawnCmd, invocation.args, {
-    cwd: serverDir,
-    env: childEnv,
-    shell: false,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  instance.child = child;
-  appendLog(server.uuid, `Started Node.js process (PID ${child.pid ?? 'unknown'}) on ${primaryAlloc.ip}:${primaryAlloc.port}`);
-
-  child.stdout?.on('data', (chunk: Buffer) => {
-    for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-      appendLog(server.uuid, line);
-    }
-  });
-  child.stderr?.on('data', (chunk: Buffer) => {
-    for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-      appendLog(server.uuid, `[stderr] ${line}`);
-    }
-  });
-  child.on('error', (err) => {
-    appendLog(server.uuid, `Process failed to start: ${err.message}`);
-    instances.delete(server.uuid);
-  });
-  child.on('exit', (code, signal) => {
-    appendLog(server.uuid, `Process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
-    instances.delete(server.uuid);
-    const db = readDb();
-    const target = db.servers.find((s) => s.uuid === server.uuid);
-    if (target && target.status === 'running') {
-      target.status = 'stopped';
-      writeDb(db);
-    }
-  });
+  await runDeploymentPipeline();
 }
 
 export async function stopServerRuntime(uuid: string): Promise<void> {
   const inst = instances.get(uuid);
-  if (!inst) return;
+  if (!inst) {
+    setPhase(uuid, 'stopped');
+    return;
+  }
+  inst.aborted = true;
   instances.delete(uuid);
 
   if (inst.httpServer) {
@@ -380,31 +725,32 @@ export async function stopServerRuntime(uuid: string): Promise<void> {
       inst.httpServer!.close(() => resolve());
     });
   }
-  if (inst.child && !inst.child.killed) {
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        try {
-          inst.child?.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 1500);
-      inst.child!.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      inst.child!.kill('SIGTERM');
-    });
+  if (inst.hookChild) {
+    await killChildGracefully(inst.hookChild);
   }
+  if (inst.child) {
+    await killChildGracefully(inst.child);
+  }
+  const pendingBoot = activeBootPromises.get(uuid);
+  if (pendingBoot) {
+    await pendingBoot.catch(() => {});
+  }
+  appendLog(uuid, '[stop] Server stopped.');
+  setPhase(uuid, 'stopped');
 }
 
-export async function restartServerRuntime(server: VpsServerRecord): Promise<void> {
+export async function restartServerRuntime(
+  server: VpsServerRecord,
+  options: { backgroundHooks?: boolean } = {}
+): Promise<void> {
   await stopServerRuntime(server.uuid);
-  await startServerRuntime(server);
+  await startServerRuntime(server, options);
 }
 
 export function deleteServerWorkspace(uuid: string): void {
+  serverLogs.delete(uuid);
+  serverPhases.delete(uuid);
+  streamSubscribers.delete(uuid);
   const dir = getServerDir(uuid);
   if (fs.existsSync(dir)) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -432,6 +778,7 @@ export function getDirectoryStats(dirPath: string): { fileCount: number; totalBy
 
 export function getRuntimeSnapshot(uuid: string): {
   isRunning: boolean;
+  phase: RuntimePhase;
   uptimeSeconds: number;
   logs: string[];
   fileCount: number;
@@ -439,10 +786,12 @@ export function getRuntimeSnapshot(uuid: string): {
 } {
   const inst = instances.get(uuid);
   const stats = getDirectoryStats(getServerDir(uuid));
+  const phase = serverPhases.get(uuid) || (inst ? 'running' : 'stopped');
   return {
     isRunning: Boolean(inst),
+    phase,
     uptimeSeconds: inst ? Math.floor((Date.now() - inst.startedAt) / 1000) : 0,
-    logs: inst ? [...inst.logs] : [],
+    logs: [...(serverLogs.get(uuid) || [])],
     fileCount: stats.fileCount,
     totalBytes: stats.totalBytes,
   };
@@ -454,7 +803,7 @@ export async function bootPersistedServers(): Promise<void> {
     provisionServerWorkspace(server.uuid, server.name, server.runtime, server.entryFile);
     if (server.status === 'running') {
       try {
-        await startServerRuntime(server);
+        await startServerRuntime(server, { backgroundHooks: true });
       } catch (err) {
         console.error(`Failed to auto-start server ${server.uuid}:`, err);
       }

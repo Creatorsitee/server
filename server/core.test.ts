@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   validateDomainHostname,
+  findReservedSubdomainLabel,
   parseAllocation,
   resolveConfinedPath,
   getZoneCandidates,
@@ -39,10 +40,13 @@ import {
 import {
   getDefaultStartupConfig,
   isValidEnvKey,
+  isValidGitBranch,
+  parseSafeBuildInvocation,
   parseSafeStartupInvocation,
   resolveStartupCommand,
   validateGitAddress,
 } from './startup.ts';
+import { classifyExistingDnsConflict } from './tunnel.ts';
 import { detectLanguageId } from '../src/utils/languageDetect.ts';
 import { resolveCanonicalUrl, resolvePageSeo } from '../src/utils/seo.ts';
 import AdmZip from 'adm-zip';
@@ -329,13 +333,92 @@ test('startup configuration defaults Node.js to index.js, interpolates variables
 
   assert.equal(isValidEnvKey('DISCORD_TOKEN'), true);
   assert.equal(isValidEnvKey('PORT'), false);
+  assert.equal(isValidEnvKey('HOSTNAME'), false);
   assert.equal(isValidEnvKey('LD_PRELOAD'), false);
   assert.equal(isValidEnvKey('BAD-KEY'), false);
 
   assert.equal(validateGitAddress('https://github.com/user/repo.git'), 'https://github.com/user/repo.git');
   assert.equal(validateGitAddress('https://127.0.0.1/repo.git'), null);
   assert.equal(validateGitAddress('http://github.com/user/repo.git'), null);
+  assert.equal(isValidGitBranch('main'), true);
+  assert.equal(isValidGitBranch('feature/v2-release'), true);
+  assert.equal(isValidGitBranch('--upload-pack=evil'), false);
+  assert.equal(isValidGitBranch('main;rm -rf'), false);
+
+  const parsedNpx = parseSafeStartupInvocation('npx next start', 'node', serverDir);
+  assert.equal(parsedNpx.executable, 'npx');
+  assert.deepEqual(parsedNpx.args, ['--no-install', 'next', 'start']);
+
+  const parsedBuild = parseSafeBuildInvocation('npm run build', serverDir);
+  assert.deepEqual(parsedBuild, { executable: 'npm', args: ['run', 'build'] });
+  assert.throws(() => parseSafeBuildInvocation('npm run build && rm -rf /', serverDir));
 });
+
+test('reserved subdomain exclusions block system names and allow normal user subdomains', () => {
+  assert.equal(findReservedSubdomainLabel('api'), 'api');
+  assert.equal(findReservedSubdomainLabel('admin'), 'admin');
+  assert.equal(findReservedSubdomainLabel('panel'), 'panel');
+  assert.equal(findReservedSubdomainLabel('hosting'), 'hosting');
+  assert.equal(findReservedSubdomainLabel('bypass'), 'bypass');
+  assert.equal(findReservedSubdomainLabel('v1.api'), 'api');
+  assert.equal(findReservedSubdomainLabel('ADMIN'), 'admin');
+  assert.equal(findReservedSubdomainLabel('myapp'), null);
+  assert.equal(findReservedSubdomainLabel('toko-baju-1'), null);
+});
+
+test('classifyExistingDnsConflict protects external DNS records such as Vercel CNAME and A records', () => {
+  const tunnelTarget = '11111111-2222-3333-4444-555555555555.cfargotunnel.com';
+
+  // External Vercel CNAME must be blocked and never overwritten
+  const vercelConflict = classifyExistingDnsConflict(
+    [
+      {
+        id: 'rec-vercel',
+        type: 'CNAME',
+        name: 'landing.cmntydev.cv',
+        content: 'cname.vercel-dns.com',
+        proxied: false,
+      },
+    ],
+    'landing.cmntydev.cv',
+    tunnelTarget
+  );
+  assert.ok(vercelConflict && vercelConflict.includes('cname.vercel-dns.com'));
+
+  // External A record must be blocked
+  const aConflict = classifyExistingDnsConflict(
+    [
+      {
+        id: 'rec-ip',
+        type: 'A',
+        name: 'blog.cmntydev.cv',
+        content: '76.76.21.21',
+      },
+    ],
+    'blog.cmntydev.cv',
+    tunnelTarget
+  );
+  assert.ok(aConflict && aConflict.includes('76.76.21.21'));
+
+  // Even existing tunnel CNAME not owned by current creation is blocked from takeover
+  const existingTunnelConflict = classifyExistingDnsConflict(
+    [
+      {
+        id: 'rec-cf',
+        type: 'CNAME',
+        name: 'used.cmntydev.cv',
+        content: tunnelTarget,
+      },
+    ],
+    'used.cmntydev.cv',
+    tunnelTarget
+  );
+  assert.ok(existingTunnelConflict);
+
+  // Empty DNS result allows creation
+  assert.equal(classifyExistingDnsConflict([], 'fresh.cmntydev.cv', tunnelTarget), null);
+});
+
 
 
 

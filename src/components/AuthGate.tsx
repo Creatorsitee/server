@@ -140,7 +140,7 @@ export default function AuthGate({
             {submitting
               ? 'Processing...'
               : mode === 'setup'
-              ? 'Claim Administrator & Enter'
+              ? 'Login Admin'
               : mode === 'register'
               ? 'Create Account'
               : 'Sign In'}
