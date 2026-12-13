@@ -1,0 +1,16 @@
+{
+  "name": "cmnty – VPS Web Hosting & Cloudflare Tunnel Panel",
+  "short_name": "cmnty",
+  "description": "Deploy static and Node.js apps on automated VPS servers with CodeMirror file management and real-time Cloudflare Tunnel HTTPS domains.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#171717",
+  "theme_color": "#171717",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

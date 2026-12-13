@@ -1,0 +1,6 @@
+{
+  "name": "VPS Web Hosting & Cloudflare Tunnel Panel",
+  "description": "Automated VPS web hosting control panel with real server provisioning, File Explorer, and real-time Cloudflare DNS & Tunnel routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
