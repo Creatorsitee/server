@@ -256,13 +256,12 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
   ];
 
   return (
-    <div className="flex flex-col md:flex-row gap-6 items-start">
-      <aside className="w-full md:w-64 shrink-0 bg-neutral-800/80 border border-neutral-700 rounded p-3">
-        <div className="px-2.5 pb-2.5 mb-2 border-b border-neutral-700/70 hidden md:block">
-          <h2 className="text-sm font-semibold text-neutral-100">Admin Panel</h2>
-          <p className="text-xs text-neutral-400 mt-0.5">Kelola akun, domain &amp; tunnel</p>
-        </div>
-        <nav aria-label="Admin sections" className="flex flex-wrap md:flex-col gap-1.5">
+    <div className="flex flex-col md:flex-row gap-4 items-start">
+      <aside className="w-full md:w-52 shrink-0 bg-neutral-800/80 border border-neutral-700/80 rounded p-2">
+        <p className="px-2.5 pb-2 mb-1.5 border-b border-neutral-700/60 text-xs font-semibold text-neutral-300 hidden md:block">
+          Admin Menu
+        </p>
+        <nav aria-label="Admin sections" className="flex flex-wrap md:flex-col gap-1">
           {sidebarItems.map((item) => {
             const active = activeSection === item.id;
             return (
@@ -271,19 +270,19 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                 type="button"
                 aria-current={active ? 'page' : undefined}
                 onClick={() => setActiveSection(item.id)}
-                className={`min-h-[42px] px-3 py-2 rounded text-xs sm:text-sm font-medium flex items-center justify-between gap-2.5 whitespace-nowrap flex-1 sm:flex-initial md:w-full transition ${
+                className={`min-h-[36px] px-2.5 py-1.5 rounded text-xs font-medium flex items-center justify-between gap-2 whitespace-nowrap flex-1 sm:flex-initial md:w-full transition ${
                   active
                     ? 'bg-blue-600 text-white'
                     : 'text-neutral-300 hover:text-white hover:bg-neutral-700/60'
                 }`}
               >
-                <span className="inline-flex items-center gap-2.5">
+                <span className="inline-flex items-center gap-2">
                   {item.icon}
                   <span>{item.label}</span>
                 </span>
                 {typeof item.count === 'number' && (
                   <span
-                    className={`font-mono text-xs tabular-nums ${
+                    className={`font-mono text-[11px] tabular-nums ${
                       active ? 'text-blue-100' : 'text-neutral-400'
                     }`}
                   >
@@ -298,213 +297,216 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
 
       <div className="flex-1 min-w-0 w-full">
         {activeSection === 'cloudflare' && (
-          <section className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700">
-            <h2 className="text-lg sm:text-xl font-bold text-white mb-1.5">Cloudflare &amp; Tunnel</h2>
-        <p className="text-sm text-neutral-400 mb-5">
-          Konfigurasi Cloudflare API + Tunnel CNAME target untuk subdomain gratis.
-        </p>
+          <section className="bg-neutral-800 rounded p-4 border border-neutral-700/80 space-y-4">
+            <div className="border-b border-neutral-700/60 pb-3">
+              <h2 className="text-sm sm:text-base font-semibold text-white">Cloudflare &amp; Tunnel</h2>
+              <p className="text-xs text-neutral-400 mt-0.5">
+                Konfigurasi Cloudflare API dan target Tunnel CNAME untuk subdomain gratis.
+              </p>
+            </div>
 
-        {notice && (
-          <div
-            role="alert"
-            className={`mb-4 p-3 rounded text-sm border ${
-              notice.type === 'success'
-                ? 'bg-green-900/40 border-green-600 text-green-200'
-                : 'bg-red-900/50 border-red-500 text-red-200'
-            }`}
-          >
-            {notice.text}
-          </div>
-        )}
-
-        <form onSubmit={handleSave} className="space-y-4">
-          <div>
-            <label htmlFor="cf-api-key" className="block text-xs font-semibold text-neutral-300 mb-1">
-              Cloudflare Global API Key / Token {hasApiKey && <span className="text-green-400">(tersimpan)</span>}
-            </label>
-            <input
-              id="cf-api-key"
-              type="password"
-              value={cfKey}
-              onChange={(e) => setCfKey(e.target.value)}
-              className="w-full min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-sm text-neutral-200 focus:outline-none focus:border-blue-500"
-              placeholder={hasApiKey ? 'Kosongkan jika tidak ingin mengubah' : 'API Key'}
-            />
-          </div>
-          <div>
-            <label htmlFor="cf-email" className="block text-xs font-semibold text-neutral-300 mb-1">
-              Cloudflare Email
-            </label>
-            <input
-              id="cf-email"
-              type="email"
-              value={cfEmail}
-              onChange={(e) => setCfEmail(e.target.value)}
-              className="w-full min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-sm text-neutral-200 focus:outline-none focus:border-blue-500"
-              placeholder="nama@email.com"
-              required
-            />
-          </div>
-          <div>
-            <label htmlFor="cf-tunnel-cname" className="block text-xs font-semibold text-neutral-300 mb-1">
-              Tunnel CNAME Target
-            </label>
-            <input
-              id="cf-tunnel-cname"
-              type="text"
-              value={tunnelCname}
-              onChange={(e) => setTunnelCname(e.target.value)}
-              className="w-full min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-sm font-mono text-neutral-200 focus:outline-none focus:border-blue-500"
-              placeholder="<TUNNEL-ID>.cfargotunnel.com"
-              required
-            />
-            <p className="text-xs text-neutral-500 mt-1">Subdomain user otomatis di-CNAME ke sini.</p>
-          </div>
-          <div>
-            <label htmlFor="cf-tunnel-token" className="block text-xs font-semibold text-neutral-300 mb-1">
-              Cloudflare Tunnel Token (Opsional){' '}
-              {hasTunnelToken && <span className="text-green-400">(tersimpan)</span>}
-            </label>
-            <input
-              id="cf-tunnel-token"
-              type="password"
-              value={tunnelToken}
-              onChange={(e) => setTunnelToken(e.target.value)}
-              className="w-full min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-sm text-neutral-200 focus:outline-none focus:border-blue-500"
-              placeholder={hasTunnelToken ? 'Kosongkan jika tidak ingin mengubah' : 'eyJhIjoi...'}
-            />
-            <p className="text-xs text-neutral-500 mt-1">
-              Diambil dari Cloudflare Zero Trust → Tunnels jika memakai Tunnel Token dari web Cloudflare.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full sm:w-auto min-h-[42px] bg-green-600 hover:bg-green-500 text-white px-6 py-2 rounded text-sm font-semibold disabled:opacity-50 transition"
-            >
-              {saving ? 'Saving...' : 'Save'}
-            </button>
-            <button
-              type="button"
-              disabled={diagnosing}
-              onClick={handleDiagnose}
-              className="w-full sm:w-auto min-h-[42px] bg-neutral-700 hover:bg-neutral-600 text-neutral-100 px-4 py-2 rounded text-sm font-medium disabled:opacity-50 transition"
-            >
-              {diagnosing ? 'Memeriksa...' : 'Cek Koneksi Cloudflare'}
-            </button>
-          </div>
-        </form>
-
-        {diagError && (
-          <div role="alert" className="mt-4 p-3 rounded text-sm border bg-red-900/50 border-red-500 text-red-200">
-            {diagError}
-          </div>
-        )}
-
-        {diagItems && (
-          <div className="mt-4 space-y-2">
-            {diagItems.map((item, idx) => (
+            {notice && (
               <div
-                key={`${item.scope}-${idx}`}
-                className={`p-3 rounded text-xs border ${
-                  item.status === 'ok'
-                    ? 'bg-green-900/25 border-green-700/70 text-green-200'
-                    : item.status === 'warning'
-                    ? 'bg-yellow-900/30 border-yellow-700/70 text-yellow-200'
-                    : 'bg-red-900/35 border-red-600/80 text-red-200'
+                role="alert"
+                className={`p-2.5 rounded text-xs border ${
+                  notice.type === 'success'
+                    ? 'bg-green-900/40 border-green-600 text-green-200'
+                    : 'bg-red-900/50 border-red-500 text-red-200'
                 }`}
               >
-                <span className="font-mono font-semibold">{item.scope}:</span> {item.detail}
+                {notice.text}
               </div>
-            ))}
-          </div>
-        )}
+            )}
+
+            <form onSubmit={handleSave} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="cf-api-key" className="block text-xs font-medium text-neutral-300 mb-1">
+                    Cloudflare API Key / Token {hasApiKey && <span className="text-green-400">(tersimpan)</span>}
+                  </label>
+                  <input
+                    id="cf-api-key"
+                    type="password"
+                    value={cfKey}
+                    onChange={(e) => setCfKey(e.target.value)}
+                    className="w-full h-9 bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-blue-500"
+                    placeholder={hasApiKey ? 'Kosongkan jika tidak diubah' : 'API Key'}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cf-email" className="block text-xs font-medium text-neutral-300 mb-1">
+                    Cloudflare Email
+                  </label>
+                  <input
+                    id="cf-email"
+                    type="email"
+                    value={cfEmail}
+                    onChange={(e) => setCfEmail(e.target.value)}
+                    className="w-full h-9 bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-blue-500"
+                    placeholder="nama@email.com"
+                    required
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cf-tunnel-cname" className="block text-xs font-medium text-neutral-300 mb-1">
+                    Tunnel CNAME Target
+                  </label>
+                  <input
+                    id="cf-tunnel-cname"
+                    type="text"
+                    value={tunnelCname}
+                    onChange={(e) => setTunnelCname(e.target.value)}
+                    className="w-full h-9 bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1.5 text-xs font-mono text-neutral-200 focus:outline-none focus:border-blue-500"
+                    placeholder="<TUNNEL-ID>.cfargotunnel.com"
+                    required
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cf-tunnel-token" className="block text-xs font-medium text-neutral-300 mb-1">
+                    Tunnel Token (Opsional){' '}
+                    {hasTunnelToken && <span className="text-green-400">(tersimpan)</span>}
+                  </label>
+                  <input
+                    id="cf-tunnel-token"
+                    type="password"
+                    value={tunnelToken}
+                    onChange={(e) => setTunnelToken(e.target.value)}
+                    className="w-full h-9 bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-blue-500"
+                    placeholder={hasTunnelToken ? 'Kosongkan jika tidak diubah' : 'eyJhIjoi...'}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="h-8 bg-green-600 hover:bg-green-500 text-white px-4 rounded text-xs font-semibold disabled:opacity-50 transition"
+                >
+                  {saving ? 'Saving...' : 'Save'}
+                </button>
+                <button
+                  type="button"
+                  disabled={diagnosing}
+                  onClick={handleDiagnose}
+                  className="h-8 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 px-3.5 rounded text-xs font-medium disabled:opacity-50 transition"
+                >
+                  {diagnosing ? 'Memeriksa...' : 'Cek Koneksi Cloudflare'}
+                </button>
+              </div>
+            </form>
+
+            {diagError && (
+              <div role="alert" className="p-2.5 rounded text-xs border bg-red-900/50 border-red-500 text-red-200">
+                {diagError}
+              </div>
+            )}
+
+            {diagItems && (
+              <div className="space-y-1.5">
+                {diagItems.map((item, idx) => (
+                  <div
+                    key={`${item.scope}-${idx}`}
+                    className={`p-2.5 rounded text-xs border ${
+                      item.status === 'ok'
+                        ? 'bg-green-900/25 border-green-700/70 text-green-200'
+                        : item.status === 'warning'
+                        ? 'bg-yellow-900/30 border-yellow-700/70 text-yellow-200'
+                        : 'bg-red-900/35 border-red-600/80 text-red-200'
+                    }`}
+                  >
+                    <span className="font-mono font-semibold">{item.scope}:</span> {item.detail}
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         )}
 
         {activeSection === 'domains' && (
-          <section className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700">
-            <h3 className="text-lg sm:text-xl font-bold text-white mb-1.5">Root Domains</h3>
-        <p className="text-sm text-neutral-400 mb-5">
-          Tambahkan domain utama yang ada di akun Cloudflare kamu agar user bisa memilih dan membuat subdomain gratis.
-        </p>
+          <section className="bg-neutral-800 rounded p-4 border border-neutral-700/80 space-y-4">
+            <div className="border-b border-neutral-700/60 pb-3">
+              <h3 className="text-sm sm:text-base font-semibold text-white">Root Domains</h3>
+              <p className="text-xs text-neutral-400 mt-0.5">
+                Tambahkan domain utama Cloudflare agar user dapat membuat subdomain gratis.
+              </p>
+            </div>
 
-        {rootNotice && (
-          <div
-            role="alert"
-            className={`mb-4 p-3 rounded text-sm border ${
-              rootNotice.type === 'success'
-                ? 'bg-green-900/40 border-green-600 text-green-200'
-                : 'bg-red-900/50 border-red-500 text-red-200'
-            }`}
-          >
-            {rootNotice.text}
-          </div>
-        )}
-
-        <form onSubmit={handleAddRootDomain} className="flex flex-col sm:flex-row gap-3 mb-5">
-          <input
-            id="new-root-domain"
-            type="text"
-            value={newRootDomain}
-            onChange={(e) => setNewRootDomain(e.target.value)}
-            placeholder="contoh: cmntydev.cv"
-            aria-label="Domain root baru"
-            className="flex-1 min-w-0 min-h-[42px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 text-sm font-mono text-neutral-200 focus:outline-none focus:border-blue-500"
-            required
-          />
-          <button
-            type="submit"
-            disabled={addingRoot}
-            className="min-h-[42px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm font-semibold whitespace-nowrap shrink-0 disabled:opacity-50 transition"
-          >
-            {addingRoot ? 'Memeriksa...' : 'Add Root Domain'}
-          </button>
-        </form>
-
-        {rootDomains.length === 0 ? (
-          <p className="text-sm text-neutral-500">
-            Belum ada domain root. Tambahkan minimal 1 domain (misal <span className="font-mono text-neutral-300">cmntydev.cv</span>).
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {rootDomains.map((root) => (
+            {rootNotice && (
               <div
-                key={root}
-                className="flex items-center justify-between gap-3 bg-neutral-900/80 border border-neutral-700 rounded px-3.5 py-2.5 min-w-0"
+                role="alert"
+                className={`p-2.5 rounded text-xs border ${
+                  rootNotice.type === 'success'
+                    ? 'bg-green-900/40 border-green-600 text-green-200'
+                    : 'bg-red-900/50 border-red-500 text-red-200'
+                }`}
               >
-                <span className="font-mono text-sm text-neutral-200 truncate">*.{root}</span>
-                <button
-                  type="button"
-                  disabled={removingRoot === root}
-                  onClick={() => handleRemoveRootDomain(root)}
-                  className="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium whitespace-nowrap shrink-0 transition disabled:opacity-50"
-                >
-                  {removingRoot === root ? 'Removing...' : 'Remove'}
-                </button>
+                {rootNotice.text}
               </div>
-            ))}
-          </div>
-        )}
+            )}
+
+            <form onSubmit={handleAddRootDomain} className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="new-root-domain"
+                type="text"
+                value={newRootDomain}
+                onChange={(e) => setNewRootDomain(e.target.value)}
+                placeholder="contoh: cmntydev.cv"
+                aria-label="Domain root baru"
+                className="flex-1 min-w-0 h-9 bg-neutral-900 border border-neutral-600 rounded px-2.5 py-1.5 text-xs font-mono text-neutral-200 focus:outline-none focus:border-blue-500"
+                required
+              />
+              <button
+                type="submit"
+                disabled={addingRoot}
+                className="h-9 px-3.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-semibold whitespace-nowrap shrink-0 disabled:opacity-50 transition"
+              >
+                {addingRoot ? 'Memeriksa...' : 'Add Root Domain'}
+              </button>
+            </form>
+
+            {rootDomains.length === 0 ? (
+              <p className="text-xs text-neutral-500">
+                Belum ada domain root. Tambahkan minimal 1 domain (misal <span className="font-mono text-neutral-300">cmntydev.cv</span>).
+              </p>
+            ) : (
+              <div className="border border-neutral-700/70 rounded bg-neutral-900/40 divide-y divide-neutral-700/60">
+                {rootDomains.map((root) => (
+                  <div
+                    key={root}
+                    className="flex items-center justify-between gap-3 px-3 py-2 min-w-0"
+                  >
+                    <span className="font-mono text-xs text-neutral-200 truncate">*.{root}</span>
+                    <button
+                      type="button"
+                      disabled={removingRoot === root}
+                      onClick={() => handleRemoveRootDomain(root)}
+                      className="px-2.5 py-1 bg-red-950/60 hover:bg-red-600 border border-red-800/70 hover:border-red-500 text-red-200 hover:text-white rounded text-xs font-medium whitespace-nowrap shrink-0 transition disabled:opacity-50"
+                    >
+                      {removingRoot === root ? 'Removing...' : 'Remove'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         )}
 
         {activeSection === 'users' && (
           <section
             aria-labelledby="admin-users-heading"
-            className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700 space-y-5"
+            className="bg-neutral-800 rounded p-4 border border-neutral-700/80 space-y-3.5"
           >
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-neutral-700/70 pb-4">
+            <div className="flex items-start justify-between gap-3 border-b border-neutral-700/60 pb-3">
               <div className="min-w-0">
-                <h2 id="admin-users-heading" className="text-lg sm:text-xl font-bold text-white">
+                <h2 id="admin-users-heading" className="text-sm sm:text-base font-semibold text-white">
                   User Management
                 </h2>
-                <p className="text-sm text-neutral-400 mt-1">
-                  Menghapus user otomatis menghentikan dan menghapus seluruh server, file project, serta domain milik user tersebut.
+                <p className="text-xs text-neutral-400 mt-0.5">
+                  Hapus user otomatis menghapus seluruh server, file, dan domain miliknya.
                 </p>
-                <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400 font-mono tabular-nums mt-2.5">
-                  <span>{usersList.length} Total Users</span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-neutral-400 font-mono tabular-nums mt-1.5">
+                  <span>{usersList.length} Users</span>
                   <span aria-hidden="true">·</span>
                   <span>{userTotals.servers} Servers</span>
                   <span aria-hidden="true">·</span>
@@ -515,9 +517,9 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                 type="button"
                 disabled={loadingUsers}
                 onClick={loadAdminUsers}
-                className="min-h-[40px] px-4 py-2 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 self-start transition disabled:opacity-50"
+                className="h-8 px-3 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition disabled:opacity-50"
               >
-                <RefreshCw className={`w-4 h-4 shrink-0 ${loadingUsers ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loadingUsers ? 'animate-spin' : ''}`} />
                 Refresh
               </button>
             </div>
@@ -525,7 +527,7 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
             {usersNotice && (
               <div
                 role="alert"
-                className={`p-3 rounded text-sm border ${
+                className={`p-2.5 rounded text-xs border ${
                   usersNotice.type === 'success'
                     ? 'bg-green-900/40 border-green-600 text-green-200'
                     : 'bg-red-900/50 border-red-500 text-red-200'
@@ -535,22 +537,22 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
               </div>
             )}
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="relative flex-1 min-w-0">
-                <Search className="w-4 h-4 text-neutral-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="search"
                   value={userSearch}
                   onChange={(e) => setUserSearch(e.target.value)}
                   placeholder="Cari email atau IP user..."
                   aria-label="Cari user berdasarkan email atau IP"
-                  className="w-full min-h-[40px] bg-neutral-900 border border-neutral-600 rounded pl-9 pr-3 py-2 text-sm text-neutral-200 focus:outline-none focus:border-blue-500"
+                  className="w-full h-8 bg-neutral-900 border border-neutral-600 rounded pl-8 pr-2.5 py-1 text-xs text-neutral-200 focus:outline-none focus:border-blue-500"
                 />
               </div>
               <div
                 role="group"
                 aria-label="Filter role user"
-                className="flex items-center gap-1 p-1 bg-neutral-900 border border-neutral-700 rounded self-start sm:self-auto shrink-0"
+                className="flex items-center gap-0.5 p-0.5 bg-neutral-900 border border-neutral-700 rounded self-start sm:self-auto shrink-0"
               >
                 {(
                   [
@@ -563,7 +565,7 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                     key={opt.id}
                     type="button"
                     onClick={() => setRoleFilter(opt.id)}
-                    className={`min-h-[34px] px-3 py-1 rounded text-xs font-medium whitespace-nowrap transition ${
+                    className={`h-7 px-2.5 rounded text-xs font-medium whitespace-nowrap transition ${
                       roleFilter === opt.id
                         ? 'bg-neutral-700 text-white'
                         : 'text-neutral-400 hover:text-neutral-200'
@@ -576,10 +578,10 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
             </div>
 
             {loadingUsers && usersList.length === 0 ? (
-              <p className="text-sm text-neutral-400 py-6">Memuat daftar user...</p>
+              <p className="text-xs text-neutral-400 py-4">Memuat daftar user...</p>
             ) : filteredUsers.length === 0 ? (
-              <div className="py-10 px-4 text-center border border-neutral-700/70 rounded bg-neutral-900/40 space-y-2">
-                <p className="text-sm text-neutral-300 font-medium">
+              <div className="py-6 px-4 text-center border border-neutral-700/70 rounded bg-neutral-900/40 space-y-1.5">
+                <p className="text-xs text-neutral-300 font-medium">
                   {usersList.length === 0 ? 'Belum ada user terdaftar.' : 'Tidak ada user yang cocok dengan filter.'}
                 </p>
                 {usersList.length > 0 && (
@@ -589,7 +591,7 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                       setUserSearch('');
                       setRoleFilter('all');
                     }}
-                    className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-blue-400 hover:text-blue-300"
+                    className="px-2.5 py-1 text-xs font-medium text-blue-400 hover:text-blue-300"
                   >
                     Reset filter
                   </button>
@@ -597,7 +599,7 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
               </div>
             ) : (
               <div className="border border-neutral-700/80 rounded bg-neutral-900/40 divide-y divide-neutral-700/60 overflow-hidden">
-                <div className="hidden md:grid md:grid-cols-[minmax(0,1.6fr)_84px_84px_minmax(0,1fr)_auto] gap-4 px-4 py-2.5 bg-neutral-900/80 text-xs font-semibold text-neutral-400">
+                <div className="hidden md:grid md:grid-cols-[minmax(0,1.6fr)_72px_72px_minmax(0,1fr)_auto] gap-3 px-3 py-2 bg-neutral-900/80 text-[11px] font-semibold text-neutral-400">
                   <span>Account</span>
                   <span className="text-right">Servers</span>
                   <span className="text-right">Domains</span>
@@ -613,13 +615,13 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                   return (
                     <div
                       key={u.id}
-                      className="flex flex-col md:grid md:grid-cols-[minmax(0,1.6fr)_84px_84px_minmax(0,1fr)_auto] md:items-center gap-3 md:gap-4 px-4 py-3.5 hover:bg-neutral-800/40 transition-colors"
+                      className="flex flex-col md:grid md:grid-cols-[minmax(0,1.6fr)_72px_72px_minmax(0,1fr)_auto] md:items-center gap-2 md:gap-3 px-3 py-2.5 hover:bg-neutral-800/40 transition-colors"
                     >
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-neutral-100 truncate">
+                        <p className="text-xs font-semibold text-neutral-100 truncate">
                           {u.email}
                         </p>
-                        <div className="flex items-center gap-2 text-xs text-neutral-400 mt-0.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-neutral-400 mt-0.5">
                           <span className={u.rootAdmin ? 'text-blue-400 font-medium' : 'text-neutral-400'}>
                             {u.rootAdmin ? 'Admin' : 'User'}
                           </span>
@@ -631,26 +633,26 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                           )}
                           <span className="md:hidden" aria-hidden="true">·</span>
                           <span className="md:hidden font-mono tabular-nums">
-                            {u.serverCount} Server · {u.domainCount} Domain
+                            {u.serverCount} Srv · {u.domainCount} Dom
                           </span>
                         </div>
                       </div>
 
-                      <span className="hidden md:block text-right font-mono text-sm tabular-nums text-neutral-200">
+                      <span className="hidden md:block text-right font-mono text-xs tabular-nums text-neutral-200">
                         {u.serverCount}
                       </span>
 
-                      <span className="hidden md:block text-right font-mono text-sm tabular-nums text-neutral-200">
+                      <span className="hidden md:block text-right font-mono text-xs tabular-nums text-neutral-200">
                         {u.domainCount}
                       </span>
 
-                      <span className="font-mono text-xs tabular-nums text-neutral-400 truncate">
+                      <span className="font-mono text-[11px] tabular-nums text-neutral-400 truncate">
                         {u.registeredIp || '—'}
                       </span>
 
-                      <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                         {isProtected ? (
-                          <span className="text-xs font-mono text-neutral-500 py-1.5">
+                          <span className="text-[11px] font-mono text-neutral-500 py-1">
                             Protected
                           </span>
                         ) : isConfirming ? (
@@ -660,18 +662,18 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                               disabled={isDeleting}
                               onClick={() => handleDeleteUser(u)}
                               aria-label={`Confirm delete user ${u.email}`}
-                              className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
+                              className="h-7 px-2.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
                             >
                               {isDeleting
                                 ? 'Deleting...'
-                                : `Confirm (${u.serverCount} Server, ${u.domainCount} Domain)`}
+                                : `Confirm (${u.serverCount}S, ${u.domainCount}D)`}
                             </button>
                             <button
                               type="button"
                               disabled={isDeleting}
                               onClick={() => setConfirmDeleteUserId(null)}
                               aria-label={`Cancel delete user ${u.email}`}
-                              className="min-h-[38px] px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
+                              className="h-7 px-2.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
                             >
                               Cancel
                             </button>
@@ -685,10 +687,10 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                               setConfirmDeleteUserId(u.id);
                             }}
                             aria-label={`Delete user ${u.email}`}
-                            className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition disabled:opacity-50"
+                            className="h-7 px-2.5 bg-red-950/60 hover:bg-red-600 border border-red-800/70 hover:border-red-500 text-red-200 hover:text-white rounded text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap transition disabled:opacity-50"
                           >
-                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                            Delete User
+                            <Trash2 className="w-3 h-3 shrink-0" />
+                            Delete
                           </button>
                         )}
                       </div>
