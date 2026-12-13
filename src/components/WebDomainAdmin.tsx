@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, Trash2, Users } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Globe, RefreshCw, Search, Shield, Trash2, Users } from 'lucide-react';
 import {
   apiRequest,
   type AdminConfigResponse,
@@ -7,12 +7,17 @@ import {
   type PanelUser,
 } from '../api/client';
 
+type AdminSection = 'cloudflare' | 'domains' | 'users';
+type UserRoleFilter = 'all' | 'users' | 'admins';
+
 interface WebDomainAdminProps {
   user: PanelUser;
   onUsersChanged?: () => void;
 }
 
 export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminProps) {
+  const [activeSection, setActiveSection] = useState<AdminSection>('users');
+
   const [cfKey, setCfKey] = useState('');
   const [cfEmail, setCfEmail] = useState('');
   const [tunnelCname, setTunnelCname] = useState('');
@@ -36,6 +41,34 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
   const [usersNotice, setUsersNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
+  const [userSearch, setUserSearch] = useState('');
+  const [roleFilter, setRoleFilter] = useState<UserRoleFilter>('all');
+
+  const filteredUsers = useMemo(() => {
+    const query = userSearch.trim().toLowerCase();
+    return usersList.filter((u) => {
+      if (roleFilter === 'admins' && !u.rootAdmin) return false;
+      if (roleFilter === 'users' && u.rootAdmin) return false;
+      if (!query) return true;
+      return (
+        u.email.toLowerCase().includes(query) ||
+        (u.registeredIp ? u.registeredIp.toLowerCase().includes(query) : false)
+      );
+    });
+  }, [usersList, userSearch, roleFilter]);
+
+  const userTotals = useMemo(
+    () =>
+      usersList.reduce(
+        (acc, u) => {
+          acc.servers += u.serverCount;
+          acc.domains += u.domainCount;
+          return acc;
+        },
+        { servers: 0, domains: 0 }
+      ),
+    [usersList]
+  );
 
   const loadAdminUsers = useCallback(() => {
     if (!user.rootAdmin) return;
@@ -197,11 +230,76 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
   if (!user.rootAdmin) return <p className="p-6 text-red-500">Unauthorized.</p>;
   if (loading) return <p className="p-6 text-neutral-400">Loading...</p>;
 
+  const sidebarItems: Array<{
+    id: AdminSection;
+    label: string;
+    icon: React.ReactNode;
+    count?: number;
+  }> = [
+    {
+      id: 'users',
+      label: 'User Management',
+      icon: <Users className="w-4 h-4 shrink-0" />,
+      count: usersList.length,
+    },
+    {
+      id: 'cloudflare',
+      label: 'Cloudflare & Tunnel',
+      icon: <Shield className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'domains',
+      label: 'Root Domains',
+      icon: <Globe className="w-4 h-4 shrink-0" />,
+      count: rootDomains.length,
+    },
+  ];
+
   return (
-    <div className="space-y-6">
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-      <div className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700">
-        <h2 className="text-lg sm:text-xl font-bold text-white mb-1.5">Cloudflare &amp; Tunnel</h2>
+    <div className="flex flex-col md:flex-row gap-6 items-start">
+      <aside className="w-full md:w-64 shrink-0 bg-neutral-800/80 border border-neutral-700 rounded p-3">
+        <div className="px-2.5 pb-2.5 mb-2 border-b border-neutral-700/70 hidden md:block">
+          <h2 className="text-sm font-semibold text-neutral-100">Admin Panel</h2>
+          <p className="text-xs text-neutral-400 mt-0.5">Kelola akun, domain &amp; tunnel</p>
+        </div>
+        <nav aria-label="Admin sections" className="flex flex-wrap md:flex-col gap-1.5">
+          {sidebarItems.map((item) => {
+            const active = activeSection === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                onClick={() => setActiveSection(item.id)}
+                className={`min-h-[42px] px-3 py-2 rounded text-xs sm:text-sm font-medium flex items-center justify-between gap-2.5 whitespace-nowrap flex-1 sm:flex-initial md:w-full transition ${
+                  active
+                    ? 'bg-blue-600 text-white'
+                    : 'text-neutral-300 hover:text-white hover:bg-neutral-700/60'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  {item.icon}
+                  <span>{item.label}</span>
+                </span>
+                {typeof item.count === 'number' && (
+                  <span
+                    className={`font-mono text-xs tabular-nums ${
+                      active ? 'text-blue-100' : 'text-neutral-400'
+                    }`}
+                  >
+                    {item.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      <div className="flex-1 min-w-0 w-full">
+        {activeSection === 'cloudflare' && (
+          <section className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700">
+            <h2 className="text-lg sm:text-xl font-bold text-white mb-1.5">Cloudflare &amp; Tunnel</h2>
         <p className="text-sm text-neutral-400 mb-5">
           Konfigurasi Cloudflare API + Tunnel CNAME target untuk subdomain gratis.
         </p>
@@ -322,10 +420,12 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
             ))}
           </div>
         )}
-      </div>
+          </section>
+        )}
 
-      <div className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700">
-        <h3 className="text-lg font-bold text-white mb-1.5">Root Domains</h3>
+        {activeSection === 'domains' && (
+          <section className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700">
+            <h3 className="text-lg sm:text-xl font-bold text-white mb-1.5">Root Domains</h3>
         <p className="text-sm text-neutral-400 mb-5">
           Tambahkan domain utama yang ada di akun Cloudflare kamu agar user bisa memilih dan membuat subdomain gratis.
         </p>
@@ -387,138 +487,219 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
             ))}
           </div>
         )}
-      </div>
-      </div>
-
-      <section
-        aria-labelledby="admin-users-heading"
-        className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700 space-y-4"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h3 id="admin-users-heading" className="text-lg font-bold text-white flex items-center gap-2">
-              <Users className="w-5 h-5 text-blue-400 shrink-0" />
-              User Management
-            </h3>
-            <p className="text-sm text-neutral-400 mt-1">
-              Menghapus user akan otomatis menghentikan &amp; menghapus seluruh server, file project, serta domain milik user tersebut.
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={loadingUsers}
-            onClick={loadAdminUsers}
-            className="min-h-[38px] px-3.5 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-auto transition disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingUsers ? 'animate-spin' : ''}`} />
-            Refresh Users ({usersList.length})
-          </button>
-        </div>
-
-        {usersNotice && (
-          <div
-            role="alert"
-            className={`p-3 rounded text-sm border ${
-              usersNotice.type === 'success'
-                ? 'bg-green-900/40 border-green-600 text-green-200'
-                : 'bg-red-900/50 border-red-500 text-red-200'
-            }`}
-          >
-            {usersNotice.text}
-          </div>
+          </section>
         )}
 
-        {loadingUsers && usersList.length === 0 ? (
-          <p className="text-sm text-neutral-400 py-4">Memuat daftar user...</p>
-        ) : usersList.length === 0 ? (
-          <p className="text-sm text-neutral-500 py-4">Belum ada user terdaftar.</p>
-        ) : (
-          <div className="space-y-2.5">
-            {usersList.map((u) => {
-              const isSelf = u.id === user.id;
-              const isProtected = u.rootAdmin || isSelf;
-              const isConfirming = confirmDeleteUserId === u.id;
-              const isDeleting = deletingUserId === u.id;
-              return (
-                <div
-                  key={u.id}
-                  className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-neutral-900/75 border border-neutral-700/80 rounded px-4 py-3"
-                >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <span className="text-sm font-semibold text-neutral-100 break-all">
-                        {u.email}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-xs font-mono ${
-                          u.rootAdmin
-                            ? 'bg-blue-900/60 text-blue-300 border border-blue-700/60'
-                            : 'bg-neutral-800 text-neutral-300 border border-neutral-700'
-                        }`}
-                      >
-                        {u.rootAdmin ? 'Admin' : 'User'}
-                      </span>
-                      {isSelf && (
-                        <span className="text-xs font-mono text-neutral-400">(You)</span>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-400 font-mono">
-                      <span>Servers: {u.serverCount}</span>
-                      <span>Domains: {u.domainCount}</span>
-                      {u.registeredIp && <span>IP: {u.registeredIp}</span>}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
-                    {isProtected ? (
-                      <span className="text-xs font-mono text-neutral-500 px-2.5 py-1.5">
-                        Protected
-                      </span>
-                    ) : isConfirming ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={isDeleting}
-                          onClick={() => handleDeleteUser(u)}
-                          aria-label={`Confirm delete user ${u.email}`}
-                          className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
-                        >
-                          {isDeleting
-                            ? 'Deleting...'
-                            : `Confirm (${u.serverCount} Server, ${u.domainCount} Domain)`}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isDeleting}
-                          onClick={() => setConfirmDeleteUserId(null)}
-                          aria-label={`Cancel delete user ${u.email}`}
-                          className="min-h-[38px] px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={Boolean(deletingUserId)}
-                        onClick={() => {
-                          setUsersNotice(null);
-                          setConfirmDeleteUserId(u.id);
-                        }}
-                        aria-label={`Delete user ${u.email}`}
-                        className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                        Delete User
-                      </button>
-                    )}
-                  </div>
+        {activeSection === 'users' && (
+          <section
+            aria-labelledby="admin-users-heading"
+            className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700 space-y-5"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-neutral-700/70 pb-4">
+              <div className="min-w-0">
+                <h2 id="admin-users-heading" className="text-lg sm:text-xl font-bold text-white">
+                  User Management
+                </h2>
+                <p className="text-sm text-neutral-400 mt-1">
+                  Menghapus user otomatis menghentikan dan menghapus seluruh server, file project, serta domain milik user tersebut.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400 font-mono tabular-nums mt-2.5">
+                  <span>{usersList.length} Total Users</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{userTotals.servers} Servers</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{userTotals.domains} Domains</span>
                 </div>
-              );
-            })}
-          </div>
+              </div>
+              <button
+                type="button"
+                disabled={loadingUsers}
+                onClick={loadAdminUsers}
+                className="min-h-[40px] px-4 py-2 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 self-start transition disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 shrink-0 ${loadingUsers ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
+
+            {usersNotice && (
+              <div
+                role="alert"
+                className={`p-3 rounded text-sm border ${
+                  usersNotice.type === 'success'
+                    ? 'bg-green-900/40 border-green-600 text-green-200'
+                    : 'bg-red-900/50 border-red-500 text-red-200'
+                }`}
+              >
+                {usersNotice.text}
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-4 h-4 text-neutral-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder="Cari email atau IP user..."
+                  aria-label="Cari user berdasarkan email atau IP"
+                  className="w-full min-h-[40px] bg-neutral-900 border border-neutral-600 rounded pl-9 pr-3 py-2 text-sm text-neutral-200 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div
+                role="group"
+                aria-label="Filter role user"
+                className="flex items-center gap-1 p-1 bg-neutral-900 border border-neutral-700 rounded self-start sm:self-auto shrink-0"
+              >
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'users', label: 'Users' },
+                    { id: 'admins', label: 'Admin' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setRoleFilter(opt.id)}
+                    className={`min-h-[34px] px-3 py-1 rounded text-xs font-medium whitespace-nowrap transition ${
+                      roleFilter === opt.id
+                        ? 'bg-neutral-700 text-white'
+                        : 'text-neutral-400 hover:text-neutral-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {loadingUsers && usersList.length === 0 ? (
+              <p className="text-sm text-neutral-400 py-6">Memuat daftar user...</p>
+            ) : filteredUsers.length === 0 ? (
+              <div className="py-10 px-4 text-center border border-neutral-700/70 rounded bg-neutral-900/40 space-y-2">
+                <p className="text-sm text-neutral-300 font-medium">
+                  {usersList.length === 0 ? 'Belum ada user terdaftar.' : 'Tidak ada user yang cocok dengan filter.'}
+                </p>
+                {usersList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserSearch('');
+                      setRoleFilter('all');
+                    }}
+                    className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-blue-400 hover:text-blue-300"
+                  >
+                    Reset filter
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="border border-neutral-700/80 rounded bg-neutral-900/40 divide-y divide-neutral-700/60 overflow-hidden">
+                <div className="hidden md:grid md:grid-cols-[minmax(0,1.6fr)_84px_84px_minmax(0,1fr)_auto] gap-4 px-4 py-2.5 bg-neutral-900/80 text-xs font-semibold text-neutral-400">
+                  <span>Account</span>
+                  <span className="text-right">Servers</span>
+                  <span className="text-right">Domains</span>
+                  <span>IP Address</span>
+                  <span className="text-right">Action</span>
+                </div>
+
+                {filteredUsers.map((u) => {
+                  const isSelf = u.id === user.id;
+                  const isProtected = u.rootAdmin || isSelf;
+                  const isConfirming = confirmDeleteUserId === u.id;
+                  const isDeleting = deletingUserId === u.id;
+                  return (
+                    <div
+                      key={u.id}
+                      className="flex flex-col md:grid md:grid-cols-[minmax(0,1.6fr)_84px_84px_minmax(0,1fr)_auto] md:items-center gap-3 md:gap-4 px-4 py-3.5 hover:bg-neutral-800/40 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-neutral-100 truncate">
+                          {u.email}
+                        </p>
+                        <div className="flex items-center gap-2 text-xs text-neutral-400 mt-0.5">
+                          <span className={u.rootAdmin ? 'text-blue-400 font-medium' : 'text-neutral-400'}>
+                            {u.rootAdmin ? 'Admin' : 'User'}
+                          </span>
+                          {isSelf && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-neutral-400">You</span>
+                            </>
+                          )}
+                          <span className="md:hidden" aria-hidden="true">·</span>
+                          <span className="md:hidden font-mono tabular-nums">
+                            {u.serverCount} Server · {u.domainCount} Domain
+                          </span>
+                        </div>
+                      </div>
+
+                      <span className="hidden md:block text-right font-mono text-sm tabular-nums text-neutral-200">
+                        {u.serverCount}
+                      </span>
+
+                      <span className="hidden md:block text-right font-mono text-sm tabular-nums text-neutral-200">
+                        {u.domainCount}
+                      </span>
+
+                      <span className="font-mono text-xs tabular-nums text-neutral-400 truncate">
+                        {u.registeredIp || '—'}
+                      </span>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                        {isProtected ? (
+                          <span className="text-xs font-mono text-neutral-500 py-1.5">
+                            Protected
+                          </span>
+                        ) : isConfirming ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => handleDeleteUser(u)}
+                              aria-label={`Confirm delete user ${u.email}`}
+                              className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
+                            >
+                              {isDeleting
+                                ? 'Deleting...'
+                                : `Confirm (${u.serverCount} Server, ${u.domainCount} Domain)`}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteUserId(null)}
+                              aria-label={`Cancel delete user ${u.email}`}
+                              className="min-h-[38px] px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={Boolean(deletingUserId)}
+                            onClick={() => {
+                              setUsersNotice(null);
+                              setConfirmDeleteUserId(u.id);
+                            }}
+                            aria-label={`Delete user ${u.email}`}
+                            className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                            Delete User
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         )}
-      </section>
+      </div>
     </div>
   );
 }
