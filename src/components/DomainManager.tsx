@@ -140,23 +140,18 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
         <p className="text-sm text-neutral-400">
           Buat domain HTTPS gratis untuk aplikasi web kamu.
         </p>
-        <div className="flex items-center gap-3 w-full sm:w-auto shrink-0">
-          <span className="text-xs font-mono text-neutral-400 tabular-nums whitespace-nowrap">
-            {domains.length}/1 domain
-          </span>
-          <button
-            type="button"
-            disabled={rootDomains.length === 0 || reachedDomainLimit}
-            onClick={() => {
-              setNotice(null);
-              setModalError(null);
-              setIsModalOpen(true);
-            }}
-            className="flex-1 sm:flex-initial min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            Add Subdomains
-          </button>
-        </div>
+        <button
+          type="button"
+          disabled={rootDomains.length === 0 || reachedDomainLimit}
+          onClick={() => {
+            setNotice(null);
+            setModalError(null);
+            setIsModalOpen(true);
+          }}
+          className="w-full sm:w-auto min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          Add Subdomains
+        </button>
       </div>
 
       {rootDomains.length === 0 && (
