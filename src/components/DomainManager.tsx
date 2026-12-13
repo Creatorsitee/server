@@ -132,24 +132,31 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
 
   const previewCleanSub = subdomain.toLowerCase().trim().replace(/^\.+|\.+$/g, '');
 
+  const reachedDomainLimit = domains.length >= 1;
+
   return (
     <div>
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
         <p className="text-sm text-neutral-400">
           Buat domain HTTPS gratis untuk aplikasi web kamu.
         </p>
-        <button
-          type="button"
-          disabled={rootDomains.length === 0}
-          onClick={() => {
-            setNotice(null);
-            setModalError(null);
-            setIsModalOpen(true);
-          }}
-          className="w-full sm:w-auto min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          Add Subdomains
-        </button>
+        <div className="flex items-center gap-3 w-full sm:w-auto shrink-0">
+          <span className="text-xs font-mono text-neutral-400 tabular-nums whitespace-nowrap">
+            {domains.length}/1 domain
+          </span>
+          <button
+            type="button"
+            disabled={rootDomains.length === 0 || reachedDomainLimit}
+            onClick={() => {
+              setNotice(null);
+              setModalError(null);
+              setIsModalOpen(true);
+            }}
+            className="flex-1 sm:flex-initial min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            Add Subdomains
+          </button>
+        </div>
       </div>
 
       {rootDomains.length === 0 && (
@@ -313,9 +320,6 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
                     URL aktif: <span className="font-mono text-blue-300">https://{previewCleanSub}.{selectedRoot}</span>
                   </p>
                 )}
-                <p className="text-xs text-neutral-500 mt-1">
-                  Nama sistem seperti <span className="font-mono">api</span>, <span className="font-mono">admin</span>, <span className="font-mono">panel</span>, <span className="font-mono">hosting</span>, <span className="font-mono">bypass</span>, atau domain yang sudah dipakai server/DNS eksternal tidak dapat digunakan.
-                </p>
               </div>
               <div>
                 <label htmlFor="domain-allocation-select" className="block text-xs font-bold text-neutral-400 uppercase mb-2">

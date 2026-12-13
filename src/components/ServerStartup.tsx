@@ -87,6 +87,7 @@ export default function ServerStartup({
           vars.GIT_ADDRESS ||
           vars.BRANCH ||
           vars.NODE_ARGS ||
+          vars.AUTO_UPDATE === '1' ||
           vars.USER_UPLOAD === '1' ||
           (vars.NPM_COMMAND && vars.NPM_COMMAND !== 'start')
         ) {
@@ -586,78 +587,48 @@ export default function ServerStartup({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="flex items-center justify-between gap-3 bg-neutral-900/70 border border-neutral-700/70 rounded px-3.5 py-2.5 cursor-pointer">
-                <div className="min-w-0">
-                  <span className="block text-xs font-semibold text-neutral-200">Auto Install Packages</span>
-                  <span className="block text-xs text-neutral-500 font-mono">npm install</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={variables.AUTO_INSTALL === '1'}
-                  onChange={(e) => updateVariable('AUTO_INSTALL', e.target.checked ? '1' : '0')}
-                  className="w-4 h-4 accent-blue-600 shrink-0"
-                />
-              </label>
-
-              <label className="flex items-center justify-between gap-3 bg-neutral-900/70 border border-neutral-700/70 rounded px-3.5 py-2.5 cursor-pointer">
-                <div className="min-w-0">
-                  <span className="block text-xs font-semibold text-neutral-200">Auto Update (Git Pull)</span>
-                  <span className="block text-xs text-neutral-500 font-mono">git pull / clone</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={variables.AUTO_UPDATE === '1'}
-                  onChange={(e) => updateVariable('AUTO_UPDATE', e.target.checked ? '1' : '0')}
-                  className="w-4 h-4 accent-blue-600 shrink-0"
-                />
-              </label>
-            </div>
-          </>
-        ) : (
-          <div className="space-y-4 pt-2 border-t border-neutral-700/50">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label htmlFor="var-static-fallback" className="block text-xs font-semibold text-neutral-400 uppercase mb-1.5">
-                  Fallback / 404 File
-                </label>
-                <input
-                  id="var-static-fallback"
-                  type="text"
-                  value={variables.FALLBACK_FILE ?? '404.html'}
-                  onChange={(e) => updateVariable('FALLBACK_FILE', e.target.value)}
-                  placeholder="404.html"
-                  className="w-full min-h-[40px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 font-mono text-sm text-neutral-100 focus:outline-none focus:border-blue-500"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="var-static-cache" className="block text-xs font-semibold text-neutral-400 uppercase mb-1.5">
-                  Cache-Control Header
-                </label>
-                <input
-                  id="var-static-cache"
-                  type="text"
-                  value={variables.CACHE_CONTROL ?? 'no-cache'}
-                  onChange={(e) => updateVariable('CACHE_CONTROL', e.target.value)}
-                  placeholder="no-cache"
-                  className="w-full min-h-[40px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 font-mono text-sm text-neutral-100 focus:outline-none focus:border-blue-500"
-                />
-              </div>
-            </div>
-
             <label className="flex items-center justify-between gap-3 bg-neutral-900/70 border border-neutral-700/70 rounded px-3.5 py-2.5 cursor-pointer">
               <div className="min-w-0">
-                <span className="block text-xs font-semibold text-neutral-200">Auto Update (Git Pull)</span>
-                <span className="block text-xs text-neutral-500 font-mono">git pull / clone</span>
+                <span className="block text-xs font-semibold text-neutral-200">Auto Install Packages</span>
+                <span className="block text-xs text-neutral-500 font-mono">npm install</span>
               </div>
               <input
                 type="checkbox"
-                checked={variables.AUTO_UPDATE === '1'}
-                onChange={(e) => updateVariable('AUTO_UPDATE', e.target.checked ? '1' : '0')}
+                checked={variables.AUTO_INSTALL === '1'}
+                onChange={(e) => updateVariable('AUTO_INSTALL', e.target.checked ? '1' : '0')}
                 className="w-4 h-4 accent-blue-600 shrink-0"
               />
             </label>
+          </>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-neutral-700/50">
+            <div>
+              <label htmlFor="var-static-fallback" className="block text-xs font-semibold text-neutral-400 uppercase mb-1.5">
+                Fallback / 404 File
+              </label>
+              <input
+                id="var-static-fallback"
+                type="text"
+                value={variables.FALLBACK_FILE ?? '404.html'}
+                onChange={(e) => updateVariable('FALLBACK_FILE', e.target.value)}
+                placeholder="404.html"
+                className="w-full min-h-[40px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 font-mono text-sm text-neutral-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="var-static-cache" className="block text-xs font-semibold text-neutral-400 uppercase mb-1.5">
+                Cache-Control Header
+              </label>
+              <input
+                id="var-static-cache"
+                type="text"
+                value={variables.CACHE_CONTROL ?? 'no-cache'}
+                onChange={(e) => updateVariable('CACHE_CONTROL', e.target.value)}
+                placeholder="no-cache"
+                className="w-full min-h-[40px] bg-neutral-900 border border-neutral-600 rounded px-3 py-2 font-mono text-sm text-neutral-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
           </div>
         )}
 
@@ -732,6 +703,19 @@ export default function ServerStartup({
                   </div>
                 </>
               )}
+
+              <label className="md:col-span-2 flex items-center justify-between gap-3 bg-neutral-900/70 border border-neutral-700/70 rounded px-3.5 py-2.5 cursor-pointer">
+                <div className="min-w-0">
+                  <span className="block text-xs font-semibold text-neutral-200">Auto Update (Git Pull)</span>
+                  <span className="block text-xs text-neutral-500 font-mono">git pull / clone</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={variables.AUTO_UPDATE === '1'}
+                  onChange={(e) => updateVariable('AUTO_UPDATE', e.target.checked ? '1' : '0')}
+                  className="w-4 h-4 accent-blue-600 shrink-0"
+                />
+              </label>
 
               <label className="md:col-span-2 flex items-center justify-between gap-3 bg-neutral-900/70 border border-neutral-700/70 rounded px-3.5 py-2.5 cursor-pointer">
                 <div className="min-w-0">

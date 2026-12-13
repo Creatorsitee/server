@@ -580,6 +580,14 @@ async function startApplication(): Promise<void> {
     }
 
     const db = readDb();
+    const ownedServerCount = db.servers.filter((s) => s.ownerId === req.user!.id).length;
+    if (ownedServerCount >= 3) {
+      res.status(403).json({
+        error: 'Maksimal 3 server per akun telah tercapai. Hapus salah satu server untuk membuat server baru.',
+      });
+      return;
+    }
+
     try {
       const port = await allocateNextFreePort(db);
       const uuid = crypto.randomUUID().slice(0, 8);
@@ -1308,6 +1316,14 @@ async function startApplication(): Promise<void> {
     }
     if (rootDomains.length === 0) {
       res.status(400).json({ error: 'Admin belum menambahkan domain root untuk subdomain gratis.' });
+      return;
+    }
+
+    const existingServerDomains = db.domains.filter((d) => d.server_uuid === server.uuid).length;
+    if (existingServerDomains >= 1) {
+      res.status(403).json({
+        error: 'Setiap server hanya dapat membuat maksimal 1 domain. Hapus domain yang ada terlebih dahulu.',
+      });
       return;
     }
 

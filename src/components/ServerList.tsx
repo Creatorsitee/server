@@ -4,6 +4,7 @@ import { apiRequest, type VpsServer } from '../api/client';
 
 interface ServerListProps {
   servers: VpsServer[];
+  currentUserId?: string;
   loading: boolean;
   onSelectServer: (uuid: string) => void;
   onCreated: (server: VpsServer) => void;
@@ -11,6 +12,7 @@ interface ServerListProps {
 
 export default function ServerList({
   servers,
+  currentUserId,
   loading,
   onSelectServer,
   onCreated,
@@ -52,6 +54,11 @@ export default function ServerList({
     );
   }
 
+  const ownedCount = currentUserId
+    ? servers.filter((s) => s.ownerId === currentUserId).length
+    : servers.length;
+  const reachedServerLimit = ownedCount >= 3;
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -63,11 +70,12 @@ export default function ServerList({
         </div>
         <button
           type="button"
+          disabled={reachedServerLimit}
           onClick={() => {
             setError(null);
             setIsCreateOpen(true);
           }}
-          className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 self-start sm:self-auto"
+          className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-sm transition inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 self-start sm:self-auto disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <Plus className="w-4 h-4" />
           Create Server

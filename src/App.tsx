@@ -320,6 +320,7 @@ export default function App() {
         ) : (
           <ServerList
             servers={servers}
+            currentUserId={user.id}
             loading={loadingServers}
             onSelectServer={(uuid) => {
               setSelectedUuid(uuid);
