@@ -243,13 +243,45 @@ export async function stopManagedTunnelDaemon(): Promise<void> {
   });
 }
 
+interface RemoteIngressRule {
+  hostname?: string;
+  service: string;
+  originRequest?: Record<string, unknown>;
+}
+
 async function syncRemoteTunnelConfigurations(
   accountId: string,
   tunnelId: string,
   domains: DomainRecord[],
-  auth: CloudflareAuth
+  auth: CloudflareAuth,
+  removedHostname?: string
 ): Promise<void> {
-  const ingress = [
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/cfd_tunnel/${encodeURIComponent(tunnelId)}/configurations`;
+
+  let preservedRules: RemoteIngressRule[] = [];
+  try {
+    const existingRes = await fetch(url, { headers: auth.headers });
+    if (existingRes.ok) {
+      const existingData = (await existingRes.json()) as {
+        success?: boolean;
+        result?: { config?: { ingress?: RemoteIngressRule[] } };
+      };
+      const existingIngress = existingData.result?.config?.ingress || [];
+      const managedHostnames = new Set(domains.map((d) => d.domain.toLowerCase()));
+      if (removedHostname) {
+        managedHostnames.add(removedHostname.toLowerCase());
+      }
+      preservedRules = existingIngress.filter((rule) => {
+        if (!rule.hostname) return false;
+        return !managedHostnames.has(rule.hostname.toLowerCase());
+      });
+    }
+  } catch {
+    preservedRules = [];
+  }
+
+  const ingress: RemoteIngressRule[] = [
+    ...preservedRules,
     ...domains.map((d) => {
       const port = d.allocation.split(':')[1];
       return {
@@ -260,7 +292,6 @@ async function syncRemoteTunnelConfigurations(
     { service: 'http_status:404' },
   ];
 
-  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/cfd_tunnel/${encodeURIComponent(tunnelId)}/configurations`;
   const res = await fetch(url, {
     method: 'PUT',
     headers: auth.headers,
@@ -311,6 +342,67 @@ async function syncLocalConfigRemove(hostname: string): Promise<void> {
   }
 }
 
+async function resolveAccountAndTunnelIds(
+  cf: CloudflareConfigRecord,
+  auth: CloudflareAuth | null
+): Promise<{ accountId: string; tunnelId: string } | null> {
+  if (cf.account_id && cf.tunnel_id) {
+    return { accountId: cf.account_id, tunnelId: cf.tunnel_id };
+  }
+
+  if (cf.encrypted_tunnel_token) {
+    try {
+      let token = '';
+      try {
+        token = decryptSecret(cf.encrypted_tunnel_token, getEncryptionSecret());
+      } catch {
+        token = decryptSecret(cf.encrypted_tunnel_token, getLegacyEncryptionSecret());
+      }
+      const decoded = decodeTunnelTokenPayload(token);
+      if (decoded.accountId && decoded.tunnelId) {
+        return { accountId: decoded.accountId, tunnelId: decoded.tunnelId };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (auth && cf.tunnel_cname) {
+    const match = cf.tunnel_cname
+      .trim()
+      .toLowerCase()
+      .match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.cfargotunnel\.com$/);
+    if (match) {
+      const tunnelId = match[1];
+      try {
+        const res = await fetch('https://api.cloudflare.com/client/v4/accounts?per_page=20', {
+          headers: auth.headers,
+        });
+        const data = (await res.json()) as {
+          success?: boolean;
+          result?: Array<{ id: string }>;
+        };
+        if (res.ok && data.success && Array.isArray(data.result)) {
+          for (const acct of data.result) {
+            if (!acct.id) continue;
+            const checkRes = await fetch(
+              `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(acct.id)}/cfd_tunnel/${encodeURIComponent(tunnelId)}`,
+              { headers: auth.headers }
+            );
+            if (checkRes.ok) {
+              return { accountId: acct.id, tunnelId };
+            }
+          }
+        }
+      } catch {
+        // ignore lookup failure and fall back to local config
+      }
+    }
+  }
+
+  return null;
+}
+
 export async function syncTunnelIngressAdd(
   hostname: string,
   port: number,
@@ -318,8 +410,14 @@ export async function syncTunnelIngressAdd(
   cf: CloudflareConfigRecord,
   auth: CloudflareAuth
 ): Promise<'local_config' | 'remote_api'> {
-  if (cf.account_id && cf.tunnel_id) {
-    await syncRemoteTunnelConfigurations(cf.account_id, cf.tunnel_id, allDomainsAfterAdd, auth);
+  const remoteTarget = await resolveAccountAndTunnelIds(cf, auth);
+  if (remoteTarget) {
+    await syncRemoteTunnelConfigurations(
+      remoteTarget.accountId,
+      remoteTarget.tunnelId,
+      allDomainsAfterAdd,
+      auth
+    );
     if (fs.existsSync(LOCAL_CLOUDFLARED_CONFIG)) {
       await syncLocalConfigAdd(hostname, port).catch(() => {});
     }
@@ -332,7 +430,7 @@ export async function syncTunnelIngressAdd(
   }
 
   throw new Error(
-    'Tunnel ingress is not configured. Add a Cloudflare Tunnel Token (or Account ID + Tunnel ID) in Admin Config, or configure /etc/cloudflared/config.yml.'
+    'Tunnel ingress is not configured. Add a Cloudflare Tunnel Token (or <TUNNEL-ID>.cfargotunnel.com CNAME) in Admin Config, or configure /etc/cloudflared/config.yml.'
   );
 }
 
@@ -342,8 +440,17 @@ export async function syncTunnelIngressRemove(
   cf: CloudflareConfigRecord,
   auth: CloudflareAuth | null
 ): Promise<void> {
-  if (auth && cf.account_id && cf.tunnel_id) {
-    await syncRemoteTunnelConfigurations(cf.account_id, cf.tunnel_id, remainingDomains, auth).catch(() => {});
+  if (auth) {
+    const remoteTarget = await resolveAccountAndTunnelIds(cf, auth);
+    if (remoteTarget) {
+      await syncRemoteTunnelConfigurations(
+        remoteTarget.accountId,
+        remoteTarget.tunnelId,
+        remainingDomains,
+        auth,
+        hostname
+      ).catch(() => {});
+    }
   }
   await syncLocalConfigRemove(hostname);
 }

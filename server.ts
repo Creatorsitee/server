@@ -47,6 +47,7 @@ import {
 import {
   buildCloudflareAuth,
   createCloudflareCname,
+  decodeTunnelTokenPayload,
   deleteCloudflareRecord,
   findZoneId,
   syncTunnelIngressAdd,
@@ -974,6 +975,10 @@ async function startApplication(): Promise<void> {
     res.json({
       cf_email: cf.email || '',
       tunnel_cname: cf.tunnel_cname || '',
+      has_api_key: Boolean(cf.encrypted_api_key),
+      has_tunnel_token: Boolean(cf.encrypted_tunnel_token),
+      account_id: cf.account_id || '',
+      tunnel_id: cf.tunnel_id || '',
     });
   });
 
@@ -985,14 +990,41 @@ async function startApplication(): Promise<void> {
     const cfKey = typeof req.body?.cf_key === 'string' ? req.body.cf_key.trim() : '';
     const cfEmail = typeof req.body?.cf_email === 'string' ? req.body.cf_email.trim() : '';
     const tunnelCname = typeof req.body?.tunnel_cname === 'string' ? req.body.tunnel_cname.trim() : '';
+    const tunnelToken = typeof req.body?.tunnel_token === 'string' ? req.body.tunnel_token.trim() : '';
 
     if (cfKey) cf.encrypted_api_key = encryptSecret(cfKey, secret);
     if (cfEmail) cf.email = cfEmail;
-    if (tunnelCname) cf.tunnel_cname = tunnelCname;
+    if (tunnelCname) {
+      cf.tunnel_cname = tunnelCname;
+      const cnameMatch = tunnelCname
+        .toLowerCase()
+        .match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.cfargotunnel\.com$/);
+      if (cnameMatch && !tunnelToken) {
+        cf.tunnel_id = cnameMatch[1];
+      }
+    }
+    if (tunnelToken) {
+      const decoded = decodeTunnelTokenPayload(tunnelToken);
+      if (!decoded.accountId || !decoded.tunnelId) {
+        res.status(422).json({ error: 'Invalid Cloudflare Tunnel Token format.' });
+        return;
+      }
+      cf.encrypted_tunnel_token = encryptSecret(tunnelToken, secret);
+      cf.account_id = decoded.accountId;
+      cf.tunnel_id = decoded.tunnelId;
+      if (!cf.tunnel_cname) {
+        cf.tunnel_cname = `${decoded.tunnelId}.cfargotunnel.com`;
+      }
+    }
 
     db.cf_config = cf;
     writeDb(db);
-    res.json({ message: 'Saved.' });
+    res.json({
+      message: 'Saved.',
+      account_id: cf.account_id || '',
+      tunnel_id: cf.tunnel_id || '',
+      tunnel_cname: cf.tunnel_cname || '',
+    });
   });
 
   // --- SEO Routes (/robots.txt & /sitemap.xml) ---

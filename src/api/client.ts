@@ -51,6 +51,10 @@ export interface FileEntry {
 export interface AdminConfigResponse {
   cf_email: string;
   tunnel_cname: string;
+  has_api_key?: boolean;
+  has_tunnel_token?: boolean;
+  account_id?: string;
+  tunnel_id?: string;
 }
 
 let inMemoryToken: string | null = null;
