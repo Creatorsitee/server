@@ -541,6 +541,9 @@ export async function startServerRuntime(
           appendLog(server.uuid, `[http] ${req.method || 'GET'} ${decoded} -> 200`);
         });
 
+        httpServer.keepAliveTimeout = 65_000;
+        httpServer.headersTimeout = 66_000;
+
         await new Promise<void>((resolve, reject) => {
           httpServer.once('error', (err) => {
             appendLog(server.uuid, `[error] Bind error on ${primaryAlloc.ip}:${primaryAlloc.port}: ${err.message}`);

@@ -152,6 +152,7 @@ export default function App() {
             onClick={() => {
               setTopView('servers');
               setSelectedUuid(null);
+              loadServers();
             }}
             className="text-base font-bold text-neutral-100 tracking-tight whitespace-nowrap shrink-0 py-1"
           >
@@ -164,6 +165,7 @@ export default function App() {
               onClick={() => {
                 setTopView('servers');
                 setSelectedUuid(null);
+                loadServers();
               }}
               className={`whitespace-nowrap shrink-0 py-1 transition-colors ${
                 topView === 'servers' ? 'text-white' : 'text-neutral-400 hover:text-neutral-200'
@@ -222,7 +224,10 @@ export default function App() {
                 <div className="flex items-center gap-2 text-xs text-neutral-500">
                   <button
                     type="button"
-                    onClick={() => setSelectedUuid(null)}
+                    onClick={() => {
+                      setSelectedUuid(null);
+                      loadServers();
+                    }}
                     className="hover:text-neutral-300 whitespace-nowrap"
                   >
                     Servers
@@ -314,7 +319,11 @@ export default function App() {
               />
             )}
             {serverTab === 'domains' && (
-              <DomainManager uuid={activeServer.uuid} allocations={activeServer.allocations} />
+              <DomainManager
+                uuid={activeServer.uuid}
+                allocations={activeServer.allocations}
+                onChanged={loadServers}
+              />
             )}
           </div>
         ) : (

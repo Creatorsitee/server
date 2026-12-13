@@ -52,6 +52,7 @@ import {
   createCloudflareCname,
   decodeTunnelTokenPayload,
   deleteCloudflareRecord,
+  disableZoneHttp3BestEffort,
   findZoneId,
   isHostnameInRemoteTunnel,
   syncTunnelIngressAdd,
@@ -927,15 +928,22 @@ async function startApplication(): Promise<void> {
 
     for (const dom of attachedDomains) {
       if (auth) {
+        const zoneId =
+          dom.zone_id ||
+          (dom.root_domain ? await findZoneId(dom.root_domain, auth).catch(() => '') : '');
         await deleteCloudflareRecord(
-          dom.zone_id,
+          zoneId,
           dom.cf_record_id,
           auth,
           dom.domain,
           db.cf_config.tunnel_cname
-        ).catch(() => {});
+        ).catch((err) => {
+          console.warn(`[webdomains] deleteCloudflareRecord warning for ${dom.domain}:`, err);
+        });
       }
-      await syncTunnelIngressRemove(dom.domain, remainingDomains, db.cf_config, auth).catch(() => {});
+      await syncTunnelIngressRemove(dom.domain, remainingDomains, db.cf_config, auth).catch((err) => {
+        console.warn(`[webdomains] syncTunnelIngressRemove warning for ${dom.domain}:`, err);
+      });
     }
 
     db.domains = remainingDomains;
@@ -1373,7 +1381,7 @@ async function startApplication(): Promise<void> {
     const reservedLabel = findReservedSubdomainLabel(chosenSub);
     if (reservedLabel) {
       res.status(422).json({
-        error: `Subdomain "${reservedLabel}" termasuk nama terlarang/sistem (api, admin, panel, hosting, bypass, dll) dan tidak dapat digunakan.`,
+        error: `Subdomain "${reservedLabel}" termasuk nama terlarang/sistem (api, admin, panel, node, dll) dan tidak dapat digunakan.`,
       });
       return;
     }
@@ -1473,6 +1481,7 @@ async function startApplication(): Promise<void> {
 
     db.domains.push(newRecord);
     writeDb(db);
+    await disableZoneHttp3BestEffort(zoneId, auth);
     res.status(201).json({
       message: `Subdomain ${domain} aktif dan siap diakses lewat HTTPS.`,
       domain: newRecord,
@@ -1506,15 +1515,22 @@ async function startApplication(): Promise<void> {
     }
 
     if (auth) {
+      const zoneId =
+        target.zone_id ||
+        (target.root_domain ? await findZoneId(target.root_domain, auth).catch(() => '') : '');
       await deleteCloudflareRecord(
-        target.zone_id,
+        zoneId,
         target.cf_record_id,
         auth,
         target.domain,
         db.cf_config.tunnel_cname
-      ).catch(() => {});
+      ).catch((err) => {
+        console.warn(`[webdomains] deleteCloudflareRecord warning for ${target.domain}:`, err);
+      });
     }
-    await syncTunnelIngressRemove(target.domain, remaining, db.cf_config, auth).catch(() => {});
+    await syncTunnelIngressRemove(target.domain, remaining, db.cf_config, auth).catch((err) => {
+      console.warn(`[webdomains] syncTunnelIngressRemove warning for ${target.domain}:`, err);
+    });
 
     db.domains = remaining;
     writeDb(db);
@@ -1621,6 +1637,7 @@ async function startApplication(): Promise<void> {
         });
         return;
       }
+      await disableZoneHttp3BestEffort(zoneId, auth);
     } catch (err) {
       res.status(422).json({
         error: err instanceof Error ? err.message : 'Gagal memeriksa domain di Cloudflare.',

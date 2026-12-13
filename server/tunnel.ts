@@ -122,6 +122,11 @@ export function classifyExistingDnsConflict(
   return `Subdomain ${cleanDomain} sudah terdaftar di Cloudflare DNS dan tidak dapat dipakai ulang.`;
 }
 
+export function isCloudflareTunnelCnameTarget(target: string): boolean {
+  const clean = target.trim().toLowerCase().replace(/\.$/, '');
+  return /\.(?:fed-)?cfargotunnel\.com$/.test(clean);
+}
+
 export async function createCloudflareCname(
   zoneId: string,
   domain: string,
@@ -134,16 +139,29 @@ export async function createCloudflareCname(
     `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(domain)}`,
     { headers: auth.headers }
   );
-  if (existingRes.ok) {
-    const existingData = (await existingRes.json()) as {
-      success?: boolean;
-      result?: CloudflareDnsRecordSummary[];
-    };
-    const conflictMsg = classifyExistingDnsConflict(existingData.result || [], domain, cnameTarget);
-    if (conflictMsg) {
-      throw new Error(conflictMsg);
+  if (!existingRes.ok) {
+    let errMsg = `HTTP ${existingRes.status}`;
+    try {
+      const errData = (await existingRes.json()) as { errors?: Array<{ message: string }> };
+      errMsg = errData.errors?.[0]?.message || errMsg;
+    } catch {
+      // ignore json parse failure
     }
+    throw new Error(`Cloudflare DNS lookup failed: ${errMsg}`);
   }
+
+  const existingData = (await existingRes.json()) as {
+    success?: boolean;
+    result?: CloudflareDnsRecordSummary[];
+  };
+  const conflictMsg = classifyExistingDnsConflict(existingData.result || [], domain, cnameTarget);
+  if (conflictMsg) {
+    throw new Error(conflictMsg);
+  }
+
+  // Cloudflare Tunnel endpoints (*.cfargotunnel.com) only resolve inside Cloudflare's edge proxy (proxied: true);
+  // non-tunnel CNAME targets keep proxy disabled (proxied: false).
+  const shouldProxy = isCloudflareTunnelCnameTarget(cnameTarget);
 
   const res = await fetcher(`https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`, {
     method: 'POST',
@@ -153,7 +171,7 @@ export async function createCloudflareCname(
       name: domain,
       content: cnameTarget,
       ttl: 1,
-      proxied: true,
+      proxied: shouldProxy,
     }),
   });
   const data = (await res.json()) as {
@@ -184,46 +202,113 @@ export async function deleteCloudflareRecord(
   expectedTunnelCname?: string,
   fetcher: typeof fetch = fetch
 ): Promise<void> {
-  if (!zoneId || !recordId) return;
+  if (!zoneId) return;
 
-  // Guard: verify the record is still our tunnel CNAME before deleting, so external records (e.g., Vercel CNAME) are never touched
-  if (expectedDomain && expectedTunnelCname) {
-    try {
-      const checkRes = await fetcher(
+  let deletedById = false;
+
+  // Guard: verify the record is still our tunnel CNAME before deleting (works whether proxied is true or false),
+  // so external records (e.g., Vercel CNAME) are never touched
+  if (recordId) {
+    let skipDirectDelete = false;
+    if (expectedDomain && expectedTunnelCname) {
+      try {
+        const checkRes = await fetcher(
+          `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(recordId)}`,
+          { headers: auth.headers }
+        );
+        if (checkRes.ok) {
+          const checkData = (await checkRes.json()) as {
+            success?: boolean;
+            result?: CloudflareDnsRecordSummary;
+          };
+          const rec = checkData.result;
+          if (rec) {
+            const recName = (rec.name || '').trim().toLowerCase().replace(/\.$/, '');
+            const expName = expectedDomain.trim().toLowerCase().replace(/\.$/, '');
+            const recTarget = (rec.content || '').trim().toLowerCase().replace(/\.$/, '');
+            const expTarget = expectedTunnelCname.trim().toLowerCase().replace(/\.$/, '');
+            if (rec.type.toUpperCase() !== 'CNAME' || recName !== expName || recTarget !== expTarget) {
+              console.warn(
+                `[webdomains] Skipped deleting non-tunnel DNS record ${recordId} (${rec.type} ${recName} -> ${recTarget})`
+              );
+              skipDirectDelete = true;
+            }
+          }
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    if (!skipDirectDelete) {
+      const delRes = await fetcher(
         `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(recordId)}`,
+        {
+          method: 'DELETE',
+          headers: auth.headers,
+        }
+      );
+      if (delRes.ok) {
+        deletedById = true;
+      } else if (delRes.status !== 404) {
+        console.warn(`[webdomains] Cloudflare delete record ${recordId} returned HTTP ${delRes.status}`);
+      }
+    }
+  }
+
+  // Fallback sweep: if recordId was missing/stale, remove only CNAMEs matching BOTH expectedDomain and expectedTunnelCname
+  if (!deletedById && expectedDomain && expectedTunnelCname) {
+    try {
+      const expName = expectedDomain.trim().toLowerCase().replace(/\.$/, '');
+      const expTarget = expectedTunnelCname.trim().toLowerCase().replace(/\.$/, '');
+      const listRes = await fetcher(
+        `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=CNAME&name=${encodeURIComponent(expName)}`,
         { headers: auth.headers }
       );
-      if (checkRes.ok) {
-        const checkData = (await checkRes.json()) as {
+      if (listRes.ok) {
+        const listData = (await listRes.json()) as {
           success?: boolean;
-          result?: CloudflareDnsRecordSummary;
+          result?: CloudflareDnsRecordSummary[];
         };
-        const rec = checkData.result;
-        if (rec) {
+        for (const rec of listData.result || []) {
           const recName = (rec.name || '').trim().toLowerCase().replace(/\.$/, '');
-          const expName = expectedDomain.trim().toLowerCase().replace(/\.$/, '');
           const recTarget = (rec.content || '').trim().toLowerCase().replace(/\.$/, '');
-          const expTarget = expectedTunnelCname.trim().toLowerCase().replace(/\.$/, '');
-          if (rec.type.toUpperCase() !== 'CNAME' || recName !== expName || recTarget !== expTarget) {
-            console.warn(
-              `[webdomains] Skipped deleting non-tunnel DNS record ${recordId} (${rec.type} ${recName} -> ${recTarget})`
-            );
-            return;
+          if (rec.type.toUpperCase() === 'CNAME' && recName === expName && recTarget === expTarget && rec.id) {
+            await fetcher(
+              `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(rec.id)}`,
+              { method: 'DELETE', headers: auth.headers }
+            ).catch(() => {});
           }
         }
       }
     } catch {
-      // continue to delete only if check succeeded or record is already gone
+      // ignore fallback sweep error
     }
   }
+}
 
-  await fetcher(
-    `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(recordId)}`,
-    {
-      method: 'DELETE',
-      headers: auth.headers,
+export async function disableZoneHttp3BestEffort(
+  zoneId: string,
+  auth: CloudflareAuth,
+  fetcher: typeof fetch = fetch
+): Promise<boolean> {
+  if (!zoneId) return false;
+  try {
+    const res = await fetcher(
+      `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/settings/http3`,
+      {
+        method: 'PATCH',
+        headers: auth.headers,
+        body: JSON.stringify({ value: 'off' }),
+      }
+    );
+    if (res.ok) {
+      return true;
     }
-  );
+  } catch {
+    // ignore best-effort network/permission failure (e.g., DNS-only API token without Zone Settings edit)
+  }
+  return false;
 }
 
 export async function isHostnameInRemoteTunnel(
@@ -281,25 +366,23 @@ async function syncRemoteTunnelConfigurations(
   const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/cfd_tunnel/${encodeURIComponent(tunnelId)}/configurations`;
 
   let preservedRules: RemoteIngressRule[] = [];
-  try {
-    const existingRes = await fetch(url, { headers: auth.headers });
-    if (existingRes.ok) {
-      const existingData = (await existingRes.json()) as {
-        success?: boolean;
-        result?: { config?: { ingress?: RemoteIngressRule[] } };
-      };
-      const existingIngress = existingData.result?.config?.ingress || [];
-      const managedHostnames = new Set(domains.map((d) => d.domain.toLowerCase()));
-      if (removedHostname) {
-        managedHostnames.add(removedHostname.toLowerCase());
-      }
-      preservedRules = existingIngress.filter((rule) => {
-        if (!rule.hostname) return false;
-        return !managedHostnames.has(rule.hostname.toLowerCase());
-      });
+  const existingRes = await fetch(url, { headers: auth.headers });
+  if (existingRes.ok) {
+    const existingData = (await existingRes.json()) as {
+      success?: boolean;
+      result?: { config?: { ingress?: RemoteIngressRule[] } };
+    };
+    const existingIngress = existingData.result?.config?.ingress || [];
+    const managedHostnames = new Set(domains.map((d) => d.domain.toLowerCase()));
+    if (removedHostname) {
+      managedHostnames.add(removedHostname.toLowerCase());
     }
-  } catch {
-    preservedRules = [];
+    preservedRules = existingIngress.filter((rule) => {
+      if (!rule.hostname) return false;
+      return !managedHostnames.has(rule.hostname.toLowerCase());
+    });
+  } else if (existingRes.status !== 404) {
+    throw new Error(`Failed to read existing tunnel ingress config (HTTP ${existingRes.status}).`);
   }
 
   const ingress: RemoteIngressRule[] = [
@@ -440,9 +523,6 @@ export async function syncTunnelIngressAdd(
       allDomainsAfterAdd,
       auth
     );
-    if (fs.existsSync(LOCAL_CLOUDFLARED_CONFIG)) {
-      await syncLocalConfigAdd(hostname, port).catch(() => {});
-    }
     return 'remote_api';
   }
 
@@ -471,7 +551,10 @@ export async function syncTunnelIngressRemove(
         remainingDomains,
         auth,
         hostname
-      ).catch(() => {});
+      ).catch((err) => {
+        console.warn(`[webdomains] syncTunnelIngressRemove warning for ${hostname}:`, err);
+      });
+      return;
     }
   }
   await syncLocalConfigRemove(hostname);

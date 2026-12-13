@@ -46,7 +46,13 @@ import {
   resolveStartupCommand,
   validateGitAddress,
 } from './startup.ts';
-import { classifyExistingDnsConflict } from './tunnel.ts';
+import {
+  classifyExistingDnsConflict,
+  createCloudflareCname,
+  deleteCloudflareRecord,
+  disableZoneHttp3BestEffort,
+  isCloudflareTunnelCnameTarget,
+} from './tunnel.ts';
 import { detectLanguageId } from '../src/utils/languageDetect.ts';
 import { resolveCanonicalUrl, resolvePageSeo } from '../src/utils/seo.ts';
 import AdmZip from 'adm-zip';
@@ -360,6 +366,18 @@ test('reserved subdomain exclusions block system names and allow normal user sub
   assert.equal(findReservedSubdomainLabel('panel'), 'panel');
   assert.equal(findReservedSubdomainLabel('hosting'), 'hosting');
   assert.equal(findReservedSubdomainLabel('bypass'), 'bypass');
+  assert.equal(findReservedSubdomainLabel('node'), 'node');
+  assert.equal(findReservedSubdomainLabel('nodejs'), 'nodejs');
+  assert.equal(findReservedSubdomainLabel('node1'), 'node1');
+  assert.equal(findReservedSubdomainLabel('node-2'), 'node-2');
+  assert.equal(findReservedSubdomainLabel('vps2'), 'vps2');
+  assert.equal(findReservedSubdomainLabel('server1'), 'server1');
+  assert.equal(findReservedSubdomainLabel('docker'), 'docker');
+  assert.equal(findReservedSubdomainLabel('nginx'), 'nginx');
+  assert.equal(findReservedSubdomainLabel('postgres'), 'postgres');
+  assert.equal(findReservedSubdomainLabel('cloudflare'), 'cloudflare');
+  assert.equal(findReservedSubdomainLabel('cmnty'), 'cmnty');
+  assert.equal(findReservedSubdomainLabel('vercel'), 'vercel');
   assert.equal(findReservedSubdomainLabel('v1.api'), 'api');
   assert.equal(findReservedSubdomainLabel('ADMIN'), 'admin');
   assert.equal(findReservedSubdomainLabel('myapp'), null);
@@ -417,6 +435,106 @@ test('classifyExistingDnsConflict protects external DNS records such as Vercel C
 
   // Empty DNS result allows creation
   assert.equal(classifyExistingDnsConflict([], 'fresh.cmntydev.cv', tunnelTarget), null);
+});
+
+test('Cloudflare DNS CNAME create & delete handle proxied and unproxied (proxied: false) records cleanly', async () => {
+  const tunnelTarget = '11111111-2222-3333-4444-555555555555.cfargotunnel.com';
+  const auth = { headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' }, email: '' };
+
+  assert.equal(isCloudflareTunnelCnameTarget(tunnelTarget), true);
+  assert.equal(isCloudflareTunnelCnameTarget('origin.example.com'), false);
+
+  const createdPayloads: Array<Record<string, unknown>> = [];
+  const createFetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(url);
+    if (urlStr.includes('/dns_records?name=')) {
+      return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
+    }
+    if (init?.method === 'POST') {
+      createdPayloads.push(JSON.parse(String(init.body)));
+      return new Response(JSON.stringify({ success: true, result: { id: 'cf-rec-123' } }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const recId1 = await createCloudflareCname('zone-1', 'app.cmntydev.cv', tunnelTarget, auth, createFetcher);
+  assert.equal(recId1, 'cf-rec-123');
+  assert.equal(createdPayloads[0]?.proxied, true);
+
+  const recId2 = await createCloudflareCname('zone-1', 'app.cmntydev.cv', 'origin.example.com', auth, createFetcher);
+  assert.equal(recId2, 'cf-rec-123');
+  assert.equal(createdPayloads[1]?.proxied, false);
+
+  // Deleting an unproxied (proxied: false) record works cleanly without error
+  const deletedIds: string[] = [];
+  const deleteUnproxiedFetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(url);
+    if (!init?.method && urlStr.endsWith('/dns_records/rec-unproxied')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: {
+            id: 'rec-unproxied',
+            type: 'CNAME',
+            name: 'app.cmntydev.cv',
+            content: tunnelTarget,
+            proxied: false,
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (init?.method === 'DELETE' && urlStr.endsWith('/dns_records/rec-unproxied')) {
+      deletedIds.push('rec-unproxied');
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  await deleteCloudflareRecord('zone-1', 'rec-unproxied', auth, 'app.cmntydev.cv', tunnelTarget, deleteUnproxiedFetcher);
+  assert.deepEqual(deletedIds, ['rec-unproxied']);
+
+  // Deleting with missing/stale recordId falls back to sweep and deletes matching unproxied CNAME while keeping external records untouched
+  const fallbackDeleted: string[] = [];
+  const fallbackFetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(url);
+    if (!init?.method && urlStr.includes('/dns_records?type=CNAME&name=app.cmntydev.cv')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: [
+            { id: 'rec-vercel', type: 'CNAME', name: 'app.cmntydev.cv', content: 'cname.vercel-dns.com', proxied: false },
+            { id: 'rec-orphan', type: 'CNAME', name: 'app.cmntydev.cv', content: tunnelTarget, proxied: false },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (init?.method === 'DELETE' && !urlStr.endsWith('/stale-id')) {
+      fallbackDeleted.push(urlStr.split('/').pop() || '');
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  await deleteCloudflareRecord('zone-1', 'stale-id', auth, 'app.cmntydev.cv', tunnelTarget, fallbackFetcher);
+  assert.deepEqual(fallbackDeleted, ['rec-orphan']);
+
+  // Best-effort HTTP/3 disable sends PATCH value:off and gracefully handles 403
+  let http3Body: Record<string, unknown> | null = null;
+  const okResult = await disableZoneHttp3BestEffort('zone-1', auth, (async (url: string | URL | Request, init?: RequestInit) => {
+    assert.ok(String(url).endsWith('/zones/zone-1/settings/http3'));
+    assert.equal(init?.method, 'PATCH');
+    http3Body = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({ success: true, result: { id: 'http3', value: 'off' } }), { status: 200 });
+  }) as typeof fetch);
+  assert.equal(okResult, true);
+  assert.deepEqual(http3Body, { value: 'off' });
+
+  const forbiddenResult = await disableZoneHttp3BestEffort('zone-1', auth, (async () => {
+    return new Response(JSON.stringify({ success: false }), { status: 403 });
+  }) as typeof fetch);
+  assert.equal(forbiddenResult, false);
 });
 
 

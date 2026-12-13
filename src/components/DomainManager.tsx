@@ -9,6 +9,7 @@ import {
 interface DomainManagerProps {
   uuid: string;
   allocations: ServerAllocation[];
+  onChanged?: () => void;
 }
 
 const GlobeIcon = () => (
@@ -28,7 +29,7 @@ const XIcon = () => (
   </svg>
 );
 
-export default function DomainManager({ uuid, allocations }: DomainManagerProps) {
+export default function DomainManager({ uuid, allocations, onChanged }: DomainManagerProps) {
   const [domains, setDomains] = useState<DomainItem[]>([]);
   const [rootDomains, setRootDomains] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -98,6 +99,7 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
           text: res.message || 'Domain created.',
         });
         fetchData();
+        onChanged?.();
       })
       .catch((err) => setModalError(err instanceof Error ? err.message : 'Failed to create domain.'))
       .finally(() => setSubmitting(false));
@@ -112,6 +114,7 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
       .then(() => {
         setConfirmDeleteId(null);
         fetchData();
+        onChanged?.();
       })
       .catch((err) =>
         setNotice({
@@ -143,6 +146,11 @@ export default function DomainManager({ uuid, allocations }: DomainManagerProps)
         <button
           type="button"
           disabled={rootDomains.length === 0 || reachedDomainLimit}
+          title={
+            reachedDomainLimit
+              ? 'Setiap server maksimal 1 domain. Hapus domain yang ada terlebih dahulu.'
+              : undefined
+          }
           onClick={() => {
             setNotice(null);
             setModalError(null);
