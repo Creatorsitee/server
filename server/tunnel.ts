@@ -71,11 +71,13 @@ export function buildCloudflareAuth(cf: CloudflareConfigRecord): CloudflareAuth 
   } catch {
     apiKey = decryptSecret(cf.encrypted_api_key, getLegacyEncryptionSecret());
   }
+  const cleanKey = apiKey.trim();
   const email = (cf.email || '').trim();
-  if (cf.auth_mode === 'api_token' || !email) {
+  const looksLikeGlobalKey = /^[a-f0-9]{32,38}$/i.test(cleanKey);
+  if (cf.auth_mode === 'api_token' || !email || !looksLikeGlobalKey) {
     return {
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${cleanKey}`,
         'Content-Type': 'application/json',
       },
       email,
@@ -84,7 +86,7 @@ export function buildCloudflareAuth(cf: CloudflareConfigRecord): CloudflareAuth 
   return {
     headers: {
       'X-Auth-Email': email,
-      'X-Auth-Key': apiKey,
+      'X-Auth-Key': cleanKey,
       'Content-Type': 'application/json',
     },
     email,

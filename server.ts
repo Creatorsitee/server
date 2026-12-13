@@ -882,7 +882,9 @@ async function startApplication(): Promise<void> {
     try {
       zoneId = await findZoneId(domain, auth);
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Cloudflare zone lookup failed.' });
+      const msg = err instanceof Error ? err.message : 'Cloudflare zone lookup failed.';
+      console.error(`[webdomains] findZoneId error for ${domain}:`, msg);
+      res.status(502).json({ error: msg });
       return;
     }
 
@@ -895,7 +897,9 @@ async function startApplication(): Promise<void> {
     try {
       cfRecordId = await createCloudflareCname(zoneId, domain, cf.tunnel_cname, auth);
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Cloudflare DNS record creation failed.' });
+      const msg = err instanceof Error ? err.message : 'Cloudflare DNS record creation failed.';
+      console.error(`[webdomains] createCloudflareCname error for ${domain}:`, msg);
+      res.status(502).json({ error: msg });
       return;
     }
 
@@ -920,10 +924,10 @@ async function startApplication(): Promise<void> {
       );
       newRecord.tunnel_mode = mode;
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update tunnel config.';
+      console.error(`[webdomains] syncTunnelIngressAdd error for ${domain}:`, msg);
       await deleteCloudflareRecord(zoneId, cfRecordId, auth).catch(() => {});
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update tunnel config.',
-      });
+      res.status(500).json({ error: msg });
       return;
     }
 
