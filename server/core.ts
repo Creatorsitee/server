@@ -776,3 +776,35 @@ export function applyUserCascadeDeletion(
   };
 }
 
+export function reorderRootDomainsList(
+  current: string[],
+  requestedOrder: unknown
+): string[] | null {
+  if (!Array.isArray(requestedOrder)) return null;
+
+  const existingNormalized = current.map((d) => d.trim().toLowerCase()).filter(Boolean);
+  const existingSet = new Set(existingNormalized);
+  const nextOrder: string[] = [];
+  const seen = new Set<string>();
+
+  for (const item of requestedOrder) {
+    if (typeof item !== 'string') return null;
+    const cleaned = item.trim().toLowerCase();
+    if (!cleaned || !existingSet.has(cleaned)) return null;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      nextOrder.push(cleaned);
+    }
+  }
+
+  for (const existing of existingNormalized) {
+    if (!seen.has(existing)) {
+      seen.add(existing);
+      nextOrder.push(existing);
+    }
+  }
+
+  return nextOrder;
+}
+
+

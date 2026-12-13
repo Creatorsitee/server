@@ -14,6 +14,7 @@ import {
   isTextEditableFile,
   parseAllocation,
   planUserCascadeDeletion,
+  reorderRootDomainsList,
   resolveConfinedPath,
   validateDomainHostname,
   verifyPassword,
@@ -1820,7 +1821,7 @@ async function startApplication(): Promise<void> {
     db.domains.push(newRecord);
     writeDb(db);
     res.status(201).json({
-      message: `Subdomain ${domain} aktif. Tunggu 10–30 detik untuk propagasi DNS Cloudflare jika belum langsung terbuka.`,
+      message: `Subdomain ${domain} aktif. Jika belum langsung terbuka, tunggu sekitar 10–30 detik hingga domain siap diakses lalu muat ulang halaman.`,
       domain: newRecord,
     });
   });
@@ -2012,6 +2013,22 @@ async function startApplication(): Promise<void> {
     res.json({
       message: `Domain root ${target} dihapus.`,
       root_domains: next,
+    });
+  });
+
+  app.put('/api/application/extensions/webdomains/root-domains/order', requireAdmin, (req, res) => {
+    const db = readDb();
+    const current = db.cf_config.root_domains || [];
+    const nextOrder = reorderRootDomainsList(current, req.body?.domains);
+    if (!nextOrder) {
+      res.status(422).json({ error: 'Daftar urutan domain root tidak valid.' });
+      return;
+    }
+    db.cf_config.root_domains = nextOrder;
+    writeDb(db);
+    res.json({
+      message: 'Urutan domain root diperbarui.',
+      root_domains: nextOrder,
     });
   });
 

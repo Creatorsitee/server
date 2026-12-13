@@ -20,7 +20,9 @@ import {
   buildCopyName,
   planUserCascadeDeletion,
   applyUserCascadeDeletion,
+  reorderRootDomainsList,
 } from './core.ts';
+import { moveListItem } from '../src/utils/reorder.ts';
 import {
   archiveServerEntries,
   chmodServerEntry,
@@ -988,4 +990,38 @@ test('planUserCascadeDeletion and applyUserCascadeDeletion remove user, owned se
     ['keep.cmnty.qzz.io']
   );
   assert.deepEqual(applied.nextDb.registration_ips, ['114.3.3.3']);
+});
+
+test('moveListItem reorders items cleanly without mutating original array', () => {
+  const source = ['cmntydev.cv', 'cyou.web.id', 'cmnty.qzz.io', 'cmnty.my.id'];
+  const movedUp = moveListItem(source, 2, 0);
+  assert.deepEqual(movedUp, ['cmnty.qzz.io', 'cmntydev.cv', 'cyou.web.id', 'cmnty.my.id']);
+  assert.deepEqual(source, ['cmntydev.cv', 'cyou.web.id', 'cmnty.qzz.io', 'cmnty.my.id']);
+
+  const movedDown = moveListItem(source, 0, 3);
+  assert.deepEqual(movedDown, ['cyou.web.id', 'cmnty.qzz.io', 'cmnty.my.id', 'cmntydev.cv']);
+
+  assert.deepEqual(moveListItem(source, -1, 2), source);
+  assert.deepEqual(moveListItem(source, 1, 99), source);
+  assert.deepEqual(moveListItem(source, 1, 1), source);
+});
+
+test('reorderRootDomainsList validates known domains, deduplicates, and preserves omitted items', () => {
+  const current = ['cmntydev.cv', 'cyou.web.id', 'cmnty.qzz.io'];
+
+  assert.deepEqual(
+    reorderRootDomainsList(current, ['cmnty.qzz.io', 'cmntydev.cv', 'cyou.web.id']),
+    ['cmnty.qzz.io', 'cmntydev.cv', 'cyou.web.id']
+  );
+
+  // Deduplicates and preserves omitted existing domain at the end
+  assert.deepEqual(
+    reorderRootDomainsList(current, [' CMNTY.QZZ.IO ', 'cmnty.qzz.io']),
+    ['cmnty.qzz.io', 'cmntydev.cv', 'cyou.web.id']
+  );
+
+  // Rejects unknown domain or malformed payloads
+  assert.equal(reorderRootDomainsList(current, ['evil.com', 'cmntydev.cv']), null);
+  assert.equal(reorderRootDomainsList(current, 'cmntydev.cv'), null);
+  assert.equal(reorderRootDomainsList(current, [123]), null);
 });

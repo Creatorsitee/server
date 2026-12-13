@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Globe, RefreshCw, Search, Shield, Trash2, Users } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Globe, GripVertical, RefreshCw, Search, Shield, Trash2, Users } from 'lucide-react';
 import {
   apiRequest,
   type AdminConfigResponse,
   type AdminUserSummary,
   type PanelUser,
 } from '../api/client';
+import { moveListItem } from '../utils/reorder';
 
 type AdminSection = 'cloudflare' | 'domains' | 'users';
 type UserRoleFilter = 'all' | 'users' | 'admins';
@@ -43,6 +44,19 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<UserRoleFilter>('all');
+
+  const [draggingDomain, setDraggingDomain] = useState<string | null>(null);
+  const [savingOrder, setSavingOrder] = useState(false);
+
+  const holdTimerRef = useRef<number | null>(null);
+  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
+  const draggingDomainRef = useRef<string | null>(null);
+  const dragOriginOrderRef = useRef<string[]>([]);
+  const latestDomainsRef = useRef<string[]>([]);
+  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  latestDomainsRef.current = rootDomains;
 
   const filteredUsers = useMemo(() => {
     const query = userSearch.trim().toLowerCase();
@@ -209,6 +223,160 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
         });
       })
       .finally(() => setRemovingRoot(null));
+  };
+
+  useEffect(() => {
+    return () => {
+      if (holdTimerRef.current !== null) {
+        window.clearTimeout(holdTimerRef.current);
+      }
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  const persistRootDomainsOrder = useCallback(
+    (nextOrder: string[], rollbackOrder: string[]) => {
+      if (nextOrder.join('|') === rollbackOrder.join('|')) return;
+      setSavingOrder(true);
+      setRootNotice(null);
+      apiRequest<{ message: string; root_domains: string[] }>(
+        '/api/application/extensions/webdomains/root-domains/order',
+        {
+          method: 'PUT',
+          body: JSON.stringify({ domains: nextOrder }),
+        }
+      )
+        .then((res) => {
+          const synced = res.root_domains || nextOrder;
+          latestDomainsRef.current = synced;
+          setRootDomains(synced);
+        })
+        .catch((err) => {
+          latestDomainsRef.current = rollbackOrder;
+          setRootDomains(rollbackOrder);
+          setRootNotice({
+            type: 'error',
+            text: err instanceof Error ? err.message : 'Gagal menyimpan urutan domain root.',
+          });
+        })
+        .finally(() => setSavingOrder(false));
+    },
+    []
+  );
+
+  const startLongPressDrag = (domain: string, e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-no-drag="true"]')) return;
+    if (latestDomainsRef.current.length < 2 || savingOrder || Boolean(removingRoot)) return;
+
+    dragCleanupRef.current?.();
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+
+    pointerStartRef.current = { x: e.clientX, y: e.clientY };
+    dragOriginOrderRef.current = [...latestDomainsRef.current];
+
+    const handlePreMove = (ev: PointerEvent) => {
+      const start = pointerStartRef.current;
+      if (!start) return;
+      if (Math.hypot(ev.clientX - start.x, ev.clientY - start.y) > 8) {
+        cleanupAll();
+      }
+    };
+
+    const handleActiveMove = (ev: PointerEvent) => {
+      const activeDomain = draggingDomainRef.current;
+      if (!activeDomain) return;
+      if (ev.cancelable) ev.preventDefault();
+
+      const currentList = latestDomainsRef.current;
+      const currentIdx = currentList.indexOf(activeDomain);
+      if (currentIdx === -1) return;
+
+      let targetIdx = currentIdx;
+      for (let i = 0; i < currentList.length; i++) {
+        if (i === currentIdx) continue;
+        const rowEl = rowRefs.current[currentList[i]];
+        if (!rowEl) continue;
+        const rect = rowEl.getBoundingClientRect();
+        const mid = rect.top + rect.height / 2;
+        if (i < currentIdx && ev.clientY < mid) {
+          targetIdx = i;
+          break;
+        }
+        if (i > currentIdx && ev.clientY > mid) {
+          targetIdx = i;
+        }
+      }
+
+      if (targetIdx !== currentIdx) {
+        const reordered = moveListItem(currentList, currentIdx, targetIdx);
+        latestDomainsRef.current = reordered;
+        setRootDomains(reordered);
+      }
+    };
+
+    const handleFinish = () => {
+      const wasActive = Boolean(draggingDomainRef.current);
+      const finalOrder = [...latestDomainsRef.current];
+      const originOrder = [...dragOriginOrderRef.current];
+      cleanupAll();
+      if (wasActive) {
+        persistRootDomainsOrder(finalOrder, originOrder);
+      }
+    };
+
+    const cleanupAll = () => {
+      if (holdTimerRef.current !== null) {
+        window.clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      window.removeEventListener('pointermove', handlePreMove);
+      window.removeEventListener('pointermove', handleActiveMove);
+      window.removeEventListener('pointerup', handleFinish);
+      window.removeEventListener('pointercancel', handleFinish);
+      pointerStartRef.current = null;
+      draggingDomainRef.current = null;
+      setDraggingDomain(null);
+      dragCleanupRef.current = null;
+    };
+
+    dragCleanupRef.current = cleanupAll;
+    window.addEventListener('pointermove', handlePreMove, { passive: true });
+    window.addEventListener('pointerup', handleFinish);
+    window.addEventListener('pointercancel', handleFinish);
+
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      window.removeEventListener('pointermove', handlePreMove);
+      window.addEventListener('pointermove', handleActiveMove, { passive: false });
+      draggingDomainRef.current = domain;
+      setDraggingDomain(domain);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(15);
+      }
+    }, 260);
+  };
+
+  const handleDomainHandleKeyDown = (domain: string, idx: number, e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    if (savingOrder || rootDomains.length < 2) return;
+    e.preventDefault();
+    const targetIdx = e.key === 'ArrowUp' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= rootDomains.length) return;
+    const prevOrder = [...rootDomains];
+    const nextOrder = moveListItem(prevOrder, idx, targetIdx);
+    latestDomainsRef.current = nextOrder;
+    setRootDomains(nextOrder);
+    persistRootDomainsOrder(nextOrder, prevOrder);
+    window.requestAnimationFrame(() => {
+      const row = rowRefs.current[domain];
+      const handleBtn = row?.querySelector<HTMLButtonElement>('[data-drag-handle="true"]');
+      handleBtn?.focus();
+    });
   };
 
   const handleDiagnose = () => {
@@ -470,23 +638,73 @@ export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminP
                 Belum ada domain root. Tambahkan minimal 1 domain (misal <span className="font-mono text-neutral-300">cmntydev.cv</span>).
               </p>
             ) : (
-              <div className="border border-neutral-700/70 rounded bg-neutral-900/40 divide-y divide-neutral-700/60">
-                {rootDomains.map((root) => (
-                  <div
-                    key={root}
-                    className="flex items-center justify-between gap-3 px-3 py-2 min-w-0"
-                  >
-                    <span className="font-mono text-xs text-neutral-200 truncate">*.{root}</span>
-                    <button
-                      type="button"
-                      disabled={removingRoot === root}
-                      onClick={() => handleRemoveRootDomain(root)}
-                      className="px-2.5 py-1 bg-red-950/60 hover:bg-red-600 border border-red-800/70 hover:border-red-500 text-red-200 hover:text-white rounded text-xs font-medium whitespace-nowrap shrink-0 transition disabled:opacity-50"
-                    >
-                      {removingRoot === root ? 'Removing...' : 'Remove'}
-                    </button>
+              <div className="space-y-2">
+                {rootDomains.length > 1 && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-400">
+                    <span>
+                      {draggingDomain
+                        ? `Menggeser *.${draggingDomain} — lepas untuk menyimpan urutan.`
+                        : 'Tahan lama pada domain lalu geser atas/bawah untuk mengurutkan.'}
+                    </span>
+                    {savingOrder && <span className="font-mono text-blue-400 shrink-0">Menyimpan...</span>}
                   </div>
-                ))}
+                )}
+                <div
+                  data-testid="root-domains-list"
+                  className="border border-neutral-700/70 rounded bg-neutral-900/40 divide-y divide-neutral-700/60"
+                >
+                  {rootDomains.map((root, idx) => {
+                    const isDragging = draggingDomain === root;
+                    const canReorder = rootDomains.length > 1;
+                    return (
+                      <div
+                        key={root}
+                        ref={(el) => {
+                          rowRefs.current[root] = el;
+                        }}
+                        data-root-domain={root}
+                        onPointerDown={(e) => startLongPressDrag(root, e)}
+                        onContextMenu={(e) => {
+                          if (draggingDomainRef.current) e.preventDefault();
+                        }}
+                        className={`flex items-center justify-between gap-2.5 px-2.5 py-1.5 min-w-0 select-none transition-colors ${
+                          isDragging
+                            ? 'bg-blue-950/75 ring-1 ring-blue-500 rounded relative z-10 shadow-lg cursor-grabbing touch-none'
+                            : canReorder
+                            ? 'hover:bg-neutral-800/50 cursor-grab touch-pan-y'
+                            : ''
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {canReorder && (
+                            <button
+                              type="button"
+                              data-drag-handle="true"
+                              onKeyDown={(e) => handleDomainHandleKeyDown(root, idx, e)}
+                              aria-label={`Urutkan *.${root}, posisi ${idx + 1} dari ${rootDomains.length}`}
+                              className={`p-1 rounded text-neutral-500 hover:text-neutral-200 focus:outline-none focus:ring-1 focus:ring-blue-500 touch-none shrink-0 ${
+                                isDragging ? 'text-blue-300 cursor-grabbing' : 'cursor-grab'
+                              }`}
+                            >
+                              <GripVertical className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <span className="font-mono text-xs text-neutral-200 truncate">*.{root}</span>
+                        </div>
+                        <button
+                          type="button"
+                          data-no-drag="true"
+                          disabled={removingRoot === root || Boolean(draggingDomain)}
+                          onClick={() => handleRemoveRootDomain(root)}
+                          aria-label={`Remove *.${root}`}
+                          className="px-2.5 py-1 bg-red-950/60 hover:bg-red-600 border border-red-800/70 hover:border-red-500 text-red-200 hover:text-white rounded text-xs font-medium whitespace-nowrap shrink-0 transition disabled:opacity-50"
+                        >
+                          {removingRoot === root ? 'Removing...' : 'Remove'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </section>
