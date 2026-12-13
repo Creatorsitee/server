@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import type { DomainRecord, PanelDatabase, PanelUser, VpsServerRecord } from './store.ts';
+import { normalizeIp } from './security.ts';
 
 export const RESERVED_SUBDOMAIN_LABELS = new Set([
   // System, admin & panel
@@ -695,5 +697,82 @@ export function buildCopyName(originalName: string, existingNames: Set<string>):
     counter += 1;
   }
   return `${stem} copy ${counter}${ext}`;
+}
+
+export interface UserCascadePlan {
+  targetUser: PanelUser;
+  ownedServers: VpsServerRecord[];
+  attachedDomains: DomainRecord[];
+  remainingDomains: DomainRecord[];
+}
+
+export function planUserCascadeDeletion(
+  db: PanelDatabase,
+  targetUserId: string
+): UserCascadePlan | null {
+  const targetUser = db.users.find((u) => u.id === targetUserId);
+  if (!targetUser) return null;
+
+  const ownedServers = db.servers.filter((s) => s.ownerId === targetUser.id);
+  const ownedServerUuids = new Set(ownedServers.map((s) => s.uuid));
+  const attachedDomains = db.domains.filter((d) => ownedServerUuids.has(d.server_uuid));
+  const remainingDomains = db.domains.filter((d) => !ownedServerUuids.has(d.server_uuid));
+
+  return {
+    targetUser,
+    ownedServers,
+    attachedDomains,
+    remainingDomains,
+  };
+}
+
+export function applyUserCascadeDeletion(
+  db: PanelDatabase,
+  targetUserId: string
+): {
+  deletedUser: PanelUser | null;
+  deletedServers: VpsServerRecord[];
+  deletedDomains: DomainRecord[];
+  nextDb: PanelDatabase;
+} {
+  const plan = planUserCascadeDeletion(db, targetUserId);
+  if (!plan) {
+    return {
+      deletedUser: null,
+      deletedServers: [],
+      deletedDomains: [],
+      nextDb: db,
+    };
+  }
+
+  const ownedServerUuids = new Set(plan.ownedServers.map((s) => s.uuid));
+  const remainingUsers = db.users.filter((u) => u.id !== targetUserId);
+  const remainingServers = db.servers.filter((s) => !ownedServerUuids.has(s.uuid));
+
+  let nextRegistrationIps = Array.isArray(db.registration_ips) ? [...db.registration_ips] : [];
+  if (plan.targetUser.registeredIp) {
+    const targetNormIp = normalizeIp(plan.targetUser.registeredIp);
+    if (targetNormIp) {
+      const stillUsedByAnotherUser = remainingUsers.some(
+        (u) => !u.rootAdmin && u.registeredIp && normalizeIp(u.registeredIp) === targetNormIp
+      );
+      if (!stillUsedByAnotherUser) {
+        nextRegistrationIps = nextRegistrationIps.filter((ip) => normalizeIp(ip) !== targetNormIp);
+      }
+    }
+  }
+
+  return {
+    deletedUser: plan.targetUser,
+    deletedServers: plan.ownedServers,
+    deletedDomains: plan.attachedDomains,
+    nextDb: {
+      ...db,
+      users: remainingUsers,
+      servers: remainingServers,
+      domains: plan.remainingDomains,
+      registration_ips: nextRegistrationIps,
+    },
+  };
 }
 

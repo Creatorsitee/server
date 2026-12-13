@@ -37,6 +37,7 @@ export interface VpsServer {
   uuid: string;
   name: string;
   ownerId: string;
+  ownerEmail?: string;
   runtime: 'static' | 'node';
   entryFile: string;
   startup?: ServerStartupConfig;
@@ -95,6 +96,16 @@ export interface AuthStatusResponse {
   canRegister?: boolean;
   clientCountry?: string | null;
   user: PanelUser | null;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  rootAdmin: boolean;
+  registeredIp: string | null;
+  createdAt: string;
+  serverCount: number;
+  domainCount: number;
 }
 
 export class ApiError extends Error {

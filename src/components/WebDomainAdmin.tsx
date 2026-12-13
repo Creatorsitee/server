@@ -1,11 +1,18 @@
-import React, { useEffect, useState } from 'react';
-import { apiRequest, type AdminConfigResponse, type PanelUser } from '../api/client';
+import React, { useCallback, useEffect, useState } from 'react';
+import { RefreshCw, Trash2, Users } from 'lucide-react';
+import {
+  apiRequest,
+  type AdminConfigResponse,
+  type AdminUserSummary,
+  type PanelUser,
+} from '../api/client';
 
 interface WebDomainAdminProps {
   user: PanelUser;
+  onUsersChanged?: () => void;
 }
 
-export default function WebDomainAdmin({ user }: WebDomainAdminProps) {
+export default function WebDomainAdmin({ user, onUsersChanged }: WebDomainAdminProps) {
   const [cfKey, setCfKey] = useState('');
   const [cfEmail, setCfEmail] = useState('');
   const [tunnelCname, setTunnelCname] = useState('');
@@ -24,6 +31,28 @@ export default function WebDomainAdmin({ user }: WebDomainAdminProps) {
   const [diagItems, setDiagItems] = useState<Array<{ scope: string; status: 'ok' | 'warning' | 'error'; detail: string }> | null>(null);
   const [diagError, setDiagError] = useState<string | null>(null);
 
+  const [usersList, setUsersList] = useState<AdminUserSummary[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [usersNotice, setUsersNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
+
+  const loadAdminUsers = useCallback(() => {
+    if (!user.rootAdmin) return;
+    setLoadingUsers(true);
+    apiRequest<{ users: AdminUserSummary[] }>('/api/admin/users')
+      .then((res) => {
+        setUsersList(res.users || []);
+      })
+      .catch((err) => {
+        setUsersNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Gagal memuat daftar user.',
+        });
+      })
+      .finally(() => setLoadingUsers(false));
+  }, [user.rootAdmin]);
+
   useEffect(() => {
     if (!user.rootAdmin) {
       setLoading(false);
@@ -41,7 +70,37 @@ export default function WebDomainAdmin({ user }: WebDomainAdminProps) {
         setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Failed to load config.' });
       })
       .finally(() => setLoading(false));
-  }, [user.rootAdmin]);
+    loadAdminUsers();
+  }, [user.rootAdmin, loadAdminUsers]);
+
+  const handleDeleteUser = (target: AdminUserSummary) => {
+    setDeletingUserId(target.id);
+    setUsersNotice(null);
+    apiRequest<{
+      message: string;
+      deletedUserId: string;
+      deletedServersCount: number;
+      deletedDomainsCount: number;
+    }>(`/api/admin/users/${encodeURIComponent(target.id)}`, {
+      method: 'DELETE',
+    })
+      .then((res) => {
+        setUsersList((prev) => prev.filter((u) => u.id !== target.id));
+        setConfirmDeleteUserId(null);
+        setUsersNotice({
+          type: 'success',
+          text: res.message || `User ${target.email} dihapus.`,
+        });
+        onUsersChanged?.();
+      })
+      .catch((err) => {
+        setUsersNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Gagal menghapus user.',
+        });
+      })
+      .finally(() => setDeletingUserId(null));
+  };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -139,7 +198,8 @@ export default function WebDomainAdmin({ user }: WebDomainAdminProps) {
   if (loading) return <p className="p-6 text-neutral-400">Loading...</p>;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
       <div className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700">
         <h2 className="text-lg sm:text-xl font-bold text-white mb-1.5">Cloudflare &amp; Tunnel</h2>
         <p className="text-sm text-neutral-400 mb-5">
@@ -328,6 +388,137 @@ export default function WebDomainAdmin({ user }: WebDomainAdminProps) {
           </div>
         )}
       </div>
+      </div>
+
+      <section
+        aria-labelledby="admin-users-heading"
+        className="bg-neutral-800 rounded p-5 sm:p-6 border border-neutral-700 space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 id="admin-users-heading" className="text-lg font-bold text-white flex items-center gap-2">
+              <Users className="w-5 h-5 text-blue-400 shrink-0" />
+              User Management
+            </h3>
+            <p className="text-sm text-neutral-400 mt-1">
+              Menghapus user akan otomatis menghentikan &amp; menghapus seluruh server, file project, serta domain milik user tersebut.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={loadingUsers}
+            onClick={loadAdminUsers}
+            className="min-h-[38px] px-3.5 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-100 rounded text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-auto transition disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingUsers ? 'animate-spin' : ''}`} />
+            Refresh Users ({usersList.length})
+          </button>
+        </div>
+
+        {usersNotice && (
+          <div
+            role="alert"
+            className={`p-3 rounded text-sm border ${
+              usersNotice.type === 'success'
+                ? 'bg-green-900/40 border-green-600 text-green-200'
+                : 'bg-red-900/50 border-red-500 text-red-200'
+            }`}
+          >
+            {usersNotice.text}
+          </div>
+        )}
+
+        {loadingUsers && usersList.length === 0 ? (
+          <p className="text-sm text-neutral-400 py-4">Memuat daftar user...</p>
+        ) : usersList.length === 0 ? (
+          <p className="text-sm text-neutral-500 py-4">Belum ada user terdaftar.</p>
+        ) : (
+          <div className="space-y-2.5">
+            {usersList.map((u) => {
+              const isSelf = u.id === user.id;
+              const isProtected = u.rootAdmin || isSelf;
+              const isConfirming = confirmDeleteUserId === u.id;
+              const isDeleting = deletingUserId === u.id;
+              return (
+                <div
+                  key={u.id}
+                  className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-neutral-900/75 border border-neutral-700/80 rounded px-4 py-3"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="text-sm font-semibold text-neutral-100 break-all">
+                        {u.email}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-xs font-mono ${
+                          u.rootAdmin
+                            ? 'bg-blue-900/60 text-blue-300 border border-blue-700/60'
+                            : 'bg-neutral-800 text-neutral-300 border border-neutral-700'
+                        }`}
+                      >
+                        {u.rootAdmin ? 'Admin' : 'User'}
+                      </span>
+                      {isSelf && (
+                        <span className="text-xs font-mono text-neutral-400">(You)</span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-400 font-mono">
+                      <span>Servers: {u.serverCount}</span>
+                      <span>Domains: {u.domainCount}</span>
+                      {u.registeredIp && <span>IP: {u.registeredIp}</span>}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                    {isProtected ? (
+                      <span className="text-xs font-mono text-neutral-500 px-2.5 py-1.5">
+                        Protected
+                      </span>
+                    ) : isConfirming ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={() => handleDeleteUser(u)}
+                          aria-label={`Confirm delete user ${u.email}`}
+                          className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
+                        >
+                          {isDeleting
+                            ? 'Deleting...'
+                            : `Confirm (${u.serverCount} Server, ${u.domainCount} Domain)`}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={() => setConfirmDeleteUserId(null)}
+                          aria-label={`Cancel delete user ${u.email}`}
+                          className="min-h-[38px] px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-xs font-medium whitespace-nowrap transition disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(deletingUserId)}
+                        onClick={() => {
+                          setUsersNotice(null);
+                          setConfirmDeleteUserId(u.id);
+                        }}
+                        aria-label={`Delete user ${u.email}`}
+                        className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        Delete User
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

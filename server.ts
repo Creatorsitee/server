@@ -7,11 +7,13 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import {
+  applyUserCascadeDeletion,
   encryptSecret,
   findReservedSubdomainLabel,
   hashPassword,
   isTextEditableFile,
   parseAllocation,
+  planUserCascadeDeletion,
   resolveConfinedPath,
   validateDomainHostname,
   verifyPassword,
@@ -759,6 +761,10 @@ async function startApplication(): Promise<void> {
       ? db.servers
       : db.servers.filter((s) => s.ownerId === req.user!.id);
 
+    const ownerEmailById = req.user!.rootAdmin
+      ? new Map(db.users.map((u) => [u.id, u.email]))
+      : null;
+
     const enriched = visible.map((s) => {
       const runtime = getRuntimeSnapshot(s.uuid);
       const domainCount = db.domains.filter((d) => d.server_uuid === s.uuid).length;
@@ -770,6 +776,7 @@ async function startApplication(): Promise<void> {
       );
       return {
         ...s,
+        ...(ownerEmailById ? { ownerEmail: ownerEmailById.get(s.ownerId) } : {}),
         startup,
         resolvedStartupCommand,
         isRunning: runtime.isRunning,
@@ -2028,6 +2035,106 @@ async function startApplication(): Promise<void> {
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Diagnostic check failed.' });
     }
+  });
+
+  // --- Admin User Management (Cascade Server & Domain Cleanup) ---
+  app.get('/api/admin/users', requireAdmin, (_req, res) => {
+    const db = readDb();
+    const users = [...db.users]
+      .sort((a, b) => {
+        if (a.rootAdmin !== b.rootAdmin) return a.rootAdmin ? -1 : 1;
+        return b.createdAt.localeCompare(a.createdAt);
+      })
+      .map((u) => {
+        const ownedServers = db.servers.filter((s) => s.ownerId === u.id);
+        const ownedUuids = new Set(ownedServers.map((s) => s.uuid));
+        const domainCount = db.domains.filter((d) => ownedUuids.has(d.server_uuid)).length;
+        return {
+          id: u.id,
+          email: u.email,
+          rootAdmin: Boolean(u.rootAdmin),
+          registeredIp: u.registeredIp || null,
+          createdAt: u.createdAt,
+          serverCount: ownedServers.length,
+          domainCount,
+        };
+      });
+    res.json({ users });
+  });
+
+  app.delete('/api/admin/users/:id', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const targetUserId = String(req.params.id || '').trim();
+    if (!targetUserId) {
+      res.status(400).json({ error: 'User ID is required.' });
+      return;
+    }
+
+    const db = readDb();
+    const plan = planUserCascadeDeletion(db, targetUserId);
+    if (!plan) {
+      res.status(404).json({ error: 'User tidak ditemukan.' });
+      return;
+    }
+    if (plan.targetUser.id === req.user?.id) {
+      res.status(400).json({ error: 'Tidak dapat menghapus akun yang sedang digunakan untuk login.' });
+      return;
+    }
+    if (plan.targetUser.rootAdmin) {
+      res.status(403).json({ error: 'Akun Root Admin tidak dapat dihapus.' });
+      return;
+    }
+
+    await Promise.allSettled(plan.ownedServers.map((srv) => stopServerRuntime(srv.uuid)));
+
+    let auth = null;
+    try {
+      auth = buildCloudflareAuth(db.cf_config);
+    } catch {
+      auth = null;
+    }
+
+    for (const dom of plan.attachedDomains) {
+      if (auth) {
+        const zoneId =
+          dom.zone_id ||
+          (dom.root_domain ? await findZoneId(dom.root_domain, auth).catch(() => '') : '');
+        await deleteCloudflareRecord(
+          zoneId,
+          dom.cf_record_id,
+          auth,
+          dom.domain,
+          db.cf_config.tunnel_cname
+        ).catch((err) => {
+          console.warn(`[admin-users] deleteCloudflareRecord warning for ${dom.domain}:`, err);
+        });
+      }
+      await syncTunnelIngressRemove(dom.domain, plan.remainingDomains, db.cf_config, auth).catch((err) => {
+        console.warn(`[admin-users] syncTunnelIngressRemove warning for ${dom.domain}:`, err);
+      });
+    }
+
+    const latestDb = readDb();
+    const applied = applyUserCascadeDeletion(latestDb, targetUserId);
+    if (!applied.deletedUser) {
+      res.status(404).json({ error: 'User tidak ditemukan.' });
+      return;
+    }
+    writeDb(applied.nextDb);
+
+    const deletedServerUuids = new Set([
+      ...plan.ownedServers.map((s) => s.uuid),
+      ...applied.deletedServers.map((s) => s.uuid),
+    ]);
+    for (const uuid of deletedServerUuids) {
+      deleteServerWorkspace(uuid);
+    }
+
+    res.json({
+      message: `User ${applied.deletedUser.email} dihapus beserta ${applied.deletedServers.length} server dan ${applied.deletedDomains.length} domain.`,
+      deletedUserId: applied.deletedUser.id,
+      deletedServersCount: applied.deletedServers.length,
+      deletedDomainsCount: applied.deletedDomains.length,
+    });
   });
 
   // --- SEO Routes (/robots.txt & /sitemap.xml) ---

@@ -216,7 +216,7 @@ export default function App() {
         )}
 
         {topView === 'admin' ? (
-          <WebDomainAdmin user={user} />
+          <WebDomainAdmin user={user} onUsersChanged={loadServers} />
         ) : activeServer ? (
           <div className="space-y-6">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-neutral-800 pb-4">
@@ -330,6 +330,7 @@ export default function App() {
           <ServerList
             servers={servers}
             currentUserId={user.id}
+            isAdmin={Boolean(user.rootAdmin)}
             loading={loadingServers}
             onSelectServer={(uuid) => {
               setSelectedUuid(uuid);
@@ -339,6 +340,9 @@ export default function App() {
               loadServers();
               setSelectedUuid(srv.uuid);
               setServerTab('files');
+            }}
+            onDeleted={() => {
+              loadServers();
             }}
           />
         )}

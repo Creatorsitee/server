@@ -1,27 +1,50 @@
 import React, { useState } from 'react';
-import { Server, Plus, X } from 'lucide-react';
+import { Server, Plus, Trash2, X } from 'lucide-react';
 import { apiRequest, type VpsServer } from '../api/client';
 
 interface ServerListProps {
   servers: VpsServer[];
   currentUserId?: string;
+  isAdmin?: boolean;
   loading: boolean;
   onSelectServer: (uuid: string) => void;
   onCreated: (server: VpsServer) => void;
+  onDeleted?: (uuid: string) => void;
 }
 
 export default function ServerList({
   servers,
   currentUserId,
+  isAdmin = false,
   loading,
   onSelectServer,
   onCreated,
+  onDeleted,
 }: ServerListProps) {
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [name, setName] = useState('');
   const [runtime, setRuntime] = useState<'static' | 'node'>('static');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDeleteUuid, setConfirmDeleteUuid] = useState<string | null>(null);
+  const [deletingUuid, setDeletingUuid] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const handleDeleteServer = async (uuid: string) => {
+    setDeletingUuid(uuid);
+    setDeleteError(null);
+    try {
+      await apiRequest<{ message: string }>(`/api/servers/${encodeURIComponent(uuid)}`, {
+        method: 'DELETE',
+      });
+      setConfirmDeleteUuid(null);
+      onDeleted?.(uuid);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Gagal menghapus server.');
+    } finally {
+      setDeletingUuid(null);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -82,6 +105,20 @@ export default function ServerList({
         </button>
       </div>
 
+      {deleteError && (
+        <div role="alert" className="p-3 bg-red-900/50 border border-red-500 text-red-200 rounded text-sm flex items-center justify-between gap-3">
+          <span>{deleteError}</span>
+          <button
+            type="button"
+            aria-label="Tutup pesan error hapus server"
+            onClick={() => setDeleteError(null)}
+            className="text-red-200 hover:text-white p-1 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {servers.length === 0 ? (
         <div className="text-center py-14 px-4 bg-neutral-800/50 rounded border border-neutral-700/50 space-y-3">
           <p className="text-neutral-300 text-sm font-medium">No web hosting servers provisioned yet.</p>
@@ -100,6 +137,8 @@ export default function ServerList({
         <div className="space-y-3">
           {servers.map((srv) => {
             const alloc = srv.allocations[0];
+            const isConfirming = confirmDeleteUuid === srv.uuid;
+            const isDeleting = deletingUuid === srv.uuid;
             return (
               <div
                 key={srv.uuid}
@@ -118,6 +157,7 @@ export default function ServerList({
                       </button>
                       <p className="text-xs font-mono text-neutral-500 mt-0.5 truncate">
                         {srv.uuid} · {srv.runtime === 'node' ? 'Node.js' : 'Static Web'}
+                        {isAdmin && srv.ownerEmail ? ` · ${srv.ownerEmail}` : ''}
                       </p>
                     </div>
                   </div>
@@ -152,11 +192,49 @@ export default function ServerList({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-end gap-2 pt-3 lg:pt-0 border-t border-neutral-700/40 lg:border-t-0 shrink-0">
+                <div className="flex flex-wrap sm:flex-nowrap items-center justify-end gap-2 pt-3 lg:pt-0 border-t border-neutral-700/40 lg:border-t-0 shrink-0">
+                  {isAdmin && (
+                    isConfirming ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={() => handleDeleteServer(srv.uuid)}
+                          aria-label={`Confirm delete server ${srv.name}`}
+                          className="flex-1 sm:flex-initial min-h-[40px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-sm font-medium inline-flex items-center justify-center whitespace-nowrap transition disabled:opacity-50"
+                        >
+                          {isDeleting ? 'Deleting...' : 'Confirm Delete'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={() => setConfirmDeleteUuid(null)}
+                          aria-label={`Cancel delete server ${srv.name}`}
+                          className="min-h-[40px] px-3 py-1.5 bg-neutral-700 hover:bg-neutral-600 text-neutral-200 rounded text-sm font-medium inline-flex items-center justify-center whitespace-nowrap transition disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(deletingUuid)}
+                        onClick={() => {
+                          setDeleteError(null);
+                          setConfirmDeleteUuid(srv.uuid);
+                        }}
+                        aria-label={`Delete server ${srv.name}`}
+                        className="min-h-[40px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition disabled:opacity-50"
+                      >
+                        <Trash2 className="w-4 h-4 shrink-0" />
+                        Delete
+                      </button>
+                    )
+                  )}
                   <button
                     type="button"
                     onClick={() => onSelectServer(srv.uuid)}
-                    className="w-full sm:w-auto min-h-[40px] justify-center px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm font-medium whitespace-nowrap"
+                    className="flex-1 sm:flex-initial sm:w-auto min-h-[40px] justify-center px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm font-medium whitespace-nowrap"
                   >
                     Manage
                   </button>

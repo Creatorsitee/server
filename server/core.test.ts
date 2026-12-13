@@ -18,6 +18,8 @@ import {
   isArchiveFile,
   parseChmodMode,
   buildCopyName,
+  planUserCascadeDeletion,
+  applyUserCascadeDeletion,
 } from './core.ts';
 import {
   archiveServerEntries,
@@ -859,8 +861,131 @@ test('PerServerDdosGuard isolates floods per server, triggers Surge Mode, and bl
   b1.release();
 });
 
+test('planUserCascadeDeletion and applyUserCascadeDeletion remove user, owned servers, attached domains, and unused registration IP', () => {
+  const db: PanelDatabase = {
+    users: [
+      {
+        id: 'admin-1',
+        email: 'admin@cmnty.dev',
+        passwordHash: 'h',
+        rootAdmin: true,
+        registeredIp: '114.1.1.1',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'user-del',
+        email: 'victim@cmnty.dev',
+        passwordHash: 'h',
+        rootAdmin: false,
+        registeredIp: '114.2.2.2',
+        createdAt: '2026-01-02T00:00:00Z',
+      },
+      {
+        id: 'user-keep',
+        email: 'keeper@cmnty.dev',
+        passwordHash: 'h',
+        rootAdmin: false,
+        registeredIp: '114.3.3.3',
+        createdAt: '2026-01-03T00:00:00Z',
+      },
+    ],
+    servers: [
+      {
+        uuid: 'srv-u1-a',
+        name: 'User1 App A',
+        ownerId: 'user-del',
+        runtime: 'node',
+        entryFile: 'index.js',
+        allocations: [{ id: 1, ip: '127.0.0.1', port: 10001, isDefault: true }],
+        status: 'running',
+        createdAt: '2026-01-02T00:00:00Z',
+      },
+      {
+        uuid: 'srv-u1-b',
+        name: 'User1 App B',
+        ownerId: 'user-del',
+        runtime: 'static',
+        entryFile: 'index.html',
+        allocations: [{ id: 2, ip: '127.0.0.1', port: 10002, isDefault: true }],
+        status: 'stopped',
+        createdAt: '2026-01-02T00:00:00Z',
+      },
+      {
+        uuid: 'srv-u2-a',
+        name: 'Keeper App',
+        ownerId: 'user-keep',
+        runtime: 'node',
+        entryFile: 'index.js',
+        allocations: [{ id: 3, ip: '127.0.0.1', port: 10003, isDefault: true }],
+        status: 'running',
+        createdAt: '2026-01-03T00:00:00Z',
+      },
+    ],
+    domains: [
+      {
+        id: 101,
+        server_uuid: 'srv-u1-a',
+        domain: 'app1.cmnty.qzz.io',
+        root_domain: 'cmnty.qzz.io',
+        allocation: '127.0.0.1:10001',
+        cf_record_id: 'cf-1',
+        zone_id: 'z-1',
+        status: 'active',
+        createdAt: '2026-01-02T00:00:00Z',
+      },
+      {
+        id: 102,
+        server_uuid: 'srv-u1-b',
+        domain: 'app2.cmnty.qzz.io',
+        root_domain: 'cmnty.qzz.io',
+        allocation: '127.0.0.1:10002',
+        cf_record_id: 'cf-2',
+        zone_id: 'z-1',
+        status: 'active',
+        createdAt: '2026-01-02T00:00:00Z',
+      },
+      {
+        id: 103,
+        server_uuid: 'srv-u2-a',
+        domain: 'keep.cmnty.qzz.io',
+        root_domain: 'cmnty.qzz.io',
+        allocation: '127.0.0.1:10003',
+        cf_record_id: 'cf-3',
+        zone_id: 'z-1',
+        status: 'active',
+        createdAt: '2026-01-03T00:00:00Z',
+      },
+    ],
+    cf_config: {},
+    registration_ips: ['114.2.2.2', '114.3.3.3'],
+  };
 
+  assert.equal(planUserCascadeDeletion(db, 'missing-id'), null);
 
+  const plan = planUserCascadeDeletion(db, 'user-del');
+  assert.ok(plan);
+  assert.equal(plan.ownedServers.length, 2);
+  assert.equal(plan.attachedDomains.length, 2);
+  assert.deepEqual(
+    plan.remainingDomains.map((d) => d.domain),
+    ['keep.cmnty.qzz.io']
+  );
 
-
-
+  const applied = applyUserCascadeDeletion(db, 'user-del');
+  assert.equal(applied.deletedUser?.id, 'user-del');
+  assert.equal(applied.deletedServers.length, 2);
+  assert.equal(applied.deletedDomains.length, 2);
+  assert.deepEqual(
+    applied.nextDb.users.map((u) => u.id),
+    ['admin-1', 'user-keep']
+  );
+  assert.deepEqual(
+    applied.nextDb.servers.map((s) => s.uuid),
+    ['srv-u2-a']
+  );
+  assert.deepEqual(
+    applied.nextDb.domains.map((d) => d.domain),
+    ['keep.cmnty.qzz.io']
+  );
+  assert.deepEqual(applied.nextDb.registration_ips, ['114.3.3.3']);
+});
